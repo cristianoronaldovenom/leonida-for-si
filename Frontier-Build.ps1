@@ -109,6 +109,12 @@ try {
     $stabilityHash = (Get-FileHash -LiteralPath $normalizedStability -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedStability)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedStability)
+    $capacityPatch = Join-Path $root 'frontier-patches/worker-capacity-and-fence.patch'
+    $normalizedCapacity = Join-Path $patchDirectory 'worker-capacity-and-fence.patch'
+    [IO.File]::WriteAllText($normalizedCapacity, [IO.File]::ReadAllText($capacityPatch).Replace($crlf, $lf), $utf8)
+    $capacityHash = (Get-FileHash -LiteralPath $normalizedCapacity -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedCapacity)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedCapacity)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -143,6 +149,7 @@ try {
         presentOutcomesPatchSha256 = $measurementPatchHash
         copyQueuePressurePatchSha256 = $copyPressureHash
         presentPipelineStabilityPatchSha256 = $stabilityHash
+        workerCapacityPatchSha256 = $capacityHash
         toolchain = $toolchain
         binarySha256 = $binaryHash
         workspaceValidationPassed = [bool]($Validate -or $ValidateOnly)
