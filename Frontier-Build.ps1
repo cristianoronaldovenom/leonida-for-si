@@ -3,15 +3,18 @@
 param(
     [switch]$Initialize,
     [switch]$Validate,
+    [switch]$ValidateOnly,
     [switch]$GpuSmoke
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($ValidateOnly -and ($Validate -or $GpuSmoke)) { throw 'ValidateOnly is separate from Validate and GpuSmoke.' }
 $root = $PSScriptRoot
 $relative = 'upstream/VIctory-NVIDIA'
 $source = Join-Path $root $relative
 $target = Join-Path $root 'frontier-build'
-$oldReceipt = Join-Path $target 'build-receipt.json'
+$receiptName = if ($ValidateOnly) { 'validation-receipt.json' } else { 'build-receipt.json' }
+$oldReceipt = Join-Path $target $receiptName
 if (Test-Path -LiteralPath $oldReceipt) { Remove-Item -LiteralPath $oldReceipt -Force }
 function Invoke-Checked {
     param([string]$Program, [string[]]$Arguments)
@@ -100,6 +103,12 @@ try {
     $copyPressureHash = (Get-FileHash -LiteralPath $normalizedCopyPressure -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedCopyPressure)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedCopyPressure)
+    $stabilityPatch = Join-Path $root 'frontier-patches/present-pipeline-stability.patch'
+    $normalizedStability = Join-Path $patchDirectory 'present-pipeline-stability.patch'
+    [IO.File]::WriteAllText($normalizedStability, [IO.File]::ReadAllText($stabilityPatch).Replace($crlf, $lf), $utf8)
+    $stabilityHash = (Get-FileHash -LiteralPath $normalizedStability -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedStability)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedStability)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -109,17 +118,21 @@ try {
     Invoke-Checked $rustup @('run',$toolchain,'rustc','--version')
     $common = @('+' + $toolchain)
     $destination = @('--target', $triple, '--target-dir', $target)
-    if ($Validate) {
+    if ($Validate -or $ValidateOnly) {
         Invoke-Checked $cargo ($common + @('clippy','--workspace','--all-targets','--locked') + $destination + @('--','-D','warnings'))
         Invoke-Checked $cargo ($common + @('clippy','--workspace','--all-targets','--all-features','--locked') + $destination + @('--','-D','warnings'))
         Invoke-Checked $cargo ($common + @('test','--workspace','--locked') + $destination)
     }
+    $binaryHash = $null
+    if (-not $ValidateOnly) {
     Invoke-Checked $cargo ($common + @('build','--release','--locked','-p','victory') + $destination)
     $exe = Join-Path $target "$triple/release/victory.exe"
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Release binary not found.' }
     Invoke-Checked $exe @('--help')
     if ($GpuSmoke) {
         Invoke-Checked $cargo ($common + @('run','--release','--locked','-p','victory-gpu','--example','list_memory') + $destination + @('--','--smoke'))
+    }
+    $binaryHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
     }
     $receipt = [ordered]@{
         upstreamCommit = $pin
@@ -129,15 +142,16 @@ try {
         recyclerPressurePatchSha256 = $memoryPatchHash
         presentOutcomesPatchSha256 = $measurementPatchHash
         copyQueuePressurePatchSha256 = $copyPressureHash
+        presentPipelineStabilityPatchSha256 = $stabilityHash
         toolchain = $toolchain
-        binarySha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
-        workspaceValidationPassed = [bool]$Validate
-        cliSmokePassed = $true
+        binarySha256 = $binaryHash
+        workspaceValidationPassed = [bool]($Validate -or $ValidateOnly)
+        cliSmokePassed = (-not $ValidateOnly)
         gpuSmokePassed = [bool]$GpuSmoke
         gameCompatibilityVerified = $false
     }
-    $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $target 'build-receipt.json') -Encoding UTF8
-    Write-Host ('Built: ' + $exe)
+    $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $target $receiptName) -Encoding UTF8
+    if ($ValidateOnly) { Write-Host 'Workspace validation passed.' } else { Write-Host ('Built: ' + $exe) }
     } finally { Pop-Location }
 } finally {
     try {

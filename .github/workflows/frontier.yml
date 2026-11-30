@@ -1,17 +1,40 @@
 name: Frontier Windows build
 on:
   push:
-    branches: [pc-compatibility-upgrade, main]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: frontier-${{ github.ref }}
-  cancel-in-progress: true
+  group: frontier-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 jobs:
-  validate-and-build:
+  release-build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Compile release and run CLI smoke
+        shell: pwsh
+        run: ./Frontier-Build.ps1 -Initialize
+      - name: Verify release receipt
+        shell: pwsh
+        run: |
+          $r = Get-Content -Raw frontier-build/build-receipt.json | ConvertFrom-Json
+          if (-not $r.presentPipelineStabilityPatchSha256 -or -not $r.cliSmokePassed) { throw 'Build incomplete' }
+          $actual = (Get-FileHash frontier-build/x86_64-pc-windows-msvc/release/victory.exe -Algorithm SHA256).Hash
+          if ($r.binarySha256 -ne $actual) { throw 'Release binary hash mismatch' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontier-build-receipt
+          path: frontier-build/build-receipt.json
+          if-no-files-found: error
+  validate:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -21,19 +44,16 @@ jobs:
           persist-credentials: false
       - name: Test frame metrics on synthetic data
         run: python frontier-frame-metrics.py --self-test
-      - name: Build and validate pinned native workspace
+      - name: Strict workspace validation
         shell: pwsh
-        run: ./Frontier-Build.ps1 -Initialize -Validate
-      - name: Verify build receipt
+        run: ./Frontier-Build.ps1 -Initialize -ValidateOnly
+      - name: Verify validation receipt
         shell: pwsh
         run: |
-          $r = Get-Content -Raw frontier-build/build-receipt.json | ConvertFrom-Json
-          if (-not $r.engineOverlaySha256 -or -not $r.workspaceValidationPassed -or -not $r.cliSmokePassed) { throw 'Validation incomplete' }
-          $actual = (Get-FileHash frontier-build/x86_64-pc-windows-msvc/release/victory.exe -Algorithm SHA256).Hash
-          if ($r.binarySha256 -ne $actual) { throw 'Release binary hash mismatch' }
-      - name: Upload build receipt
-        uses: actions/upload-artifact@v4
+          $r = Get-Content -Raw frontier-build/validation-receipt.json | ConvertFrom-Json
+          if (-not $r.presentPipelineStabilityPatchSha256 -or -not $r.workspaceValidationPassed) { throw 'Validation incomplete' }
+      - uses: actions/upload-artifact@v4
         with:
-          name: frontier-build-receipt
-          path: frontier-build/build-receipt.json
+          name: frontier-validation-receipt
+          path: frontier-build/validation-receipt.json
           if-no-files-found: error
