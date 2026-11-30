@@ -76,6 +76,12 @@ try {
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedOverlay)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedLint)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedLint)
+    $renderPatch = Join-Path $root 'frontier-patches/render-queue.patch'
+    $normalizedRender = Join-Path $patchDirectory 'render-queue.patch'
+    [IO.File]::WriteAllText($normalizedRender, [IO.File]::ReadAllText($renderPatch).Replace($crlf, $lf), $utf8)
+    $renderPatchHash = (Get-FileHash -LiteralPath $normalizedRender -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedRender)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedRender)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -101,6 +107,7 @@ try {
         upstreamCommit = $pin
         engineOverlaySha256 = $overlayHash
         upstreamLintPatchSha256 = $lintPatchHash
+        renderQueuePatchSha256 = $renderPatchHash
         toolchain = $toolchain
         binarySha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
         workspaceValidationPassed = [bool]$Validate

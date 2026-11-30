@@ -1,0 +1,144 @@
+diff --git a/crates/victory-gpu/src/host/upq.rs b/crates/victory-gpu/src/host/upq.rs
+--- a/crates/victory-gpu/src/host/upq.rs
++++ b/crates/victory-gpu/src/host/upq.rs
+@@ -40,7 +40,22 @@
+     }
+ }
+ 
+-const RETAINED_BYTES: u64 = 256 << 20;
++const RETAINED_BYTES: u64 = 256 << 20;
++// Bound allocator/list objects too, not only their bounce buffers.
++const RETAINED_SLOTS: usize = 32;
++
++// Prefer the smallest already sufficient buffer; otherwise grow the largest
++// inadequate buffer. Every candidate has completed its DIRECT fence.
++fn best_slot(sizes: impl Iterator<Item = u64>, required: u64) -> Option<usize> {
++    sizes.enumerate().min_by_key(|&(_, size)| {
++        if size >= required { (false, size - required) }
++        else { (true, required - size) }
++    }).map(|(i, _)| i)
++}
++
++fn can_retain(bytes: u64, count: usize, incoming: u64) -> bool {
++    count < RETAINED_SLOTS && incoming <= RETAINED_BYTES.saturating_sub(bytes)
++}
+ 
+ fn bounce_size(total: u64) -> u64 {
+     // Only leave slack when the slot can enter the free pool after DIRECT.
+@@ -63,8 +78,9 @@
+     queue: ID3D12CommandQueue,
+     fence: ID3D12Fence,
+     sent: u64,
+-    free: Vec<Slot>,
+-}
++    free: Vec<Slot>,
++    free_bytes: u64,
++}
+ 
+ // SAFETY: free-threaded D3D12 objects; each slot has one owning submission.
+ unsafe impl Send for Slot {}
+@@ -86,7 +102,8 @@
+                 queue,
+                 fence,
+                 sent: 0,
+-                free: Vec::new(),
++                free: Vec::new(),
++                free_bytes: 0,
+             })
+         })()
+     };
+@@ -120,4 +137,5 @@
+     // SAFETY: free slots have completed their drawing fence; caller retains sources.
+     let made = unsafe {
+         (|| -> windows::core::Result<Slot> {
+-            let mut slot = match q.free.pop() {
++            let best = best_slot(q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)), total);
++            let mut slot = match best.map(|index| q.free.swap_remove(index)) {
+@@ -124,5 +142,8 @@
+-                Some(slot) => slot,
+-                None => {
++                Some(slot) => {
++                    q.free_bytes -= slot.bounce.as_ref().map_or(0, |b| b.1);
++                    slot
++                }
++                None => {
+                     let allocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                     let list: ID3D12GraphicsCommandList =
+                         host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+@@ -174,16 +195,21 @@
+ 
+ /// Called only after the plan's DIRECT fence, which follows the COPY fence.
+ pub(super) fn give_back(slot: Slot) {
+-    if slot.bounce.as_ref().is_some_and(|b| b.1 > RETAINED_BYTES) {
+-        return; // Never pooled; release without holding the shared queue lock.
+-    }
+-    let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+-    if let Some(Some(q)) = guard.as_mut() {
+-        q.free.push(slot);
+-        while q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)).sum::<u64>() > RETAINED_BYTES {
+-            q.free.pop();
+-        }
+-    }
++    let bytes = slot.bounce.as_ref().map_or(0, |b| b.1);
++    if bytes > RETAINED_BYTES {
++        return; // Never pooled; release without holding the shared queue lock.
++    }
++    let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(Some(q)) = guard.as_mut()
++        && can_retain(q.free_bytes, q.free.len(), bytes)
++    {
++        q.free_bytes += bytes;
++        q.free.push(slot);
++        return;
++    }
++    // COM resource destruction can enter the driver. Do not hold QUEUE there.
++    drop(guard);
++    drop(slot);
+ }
+ 
+ pub(super) fn fallback() {
+@@ -213,7 +239,24 @@
+     use super::*;
+ 
+     #[test]
+-    fn the_gate_sends_only_what_clears_it() {
++    fn best_fit_uses_smallest_sufficient_and_largest_undersized() {
++        assert_eq!(best_slot([16, 4, 8].into_iter(), 6), Some(2));
++        assert_eq!(best_slot([16, 4, 8].into_iter(), 16), Some(0));
++        assert_eq!(best_slot([16, 4, 8].into_iter(), 17), Some(0));
++        assert_eq!(best_slot([0, 0].into_iter(), 1), Some(0));
++        assert_eq!(best_slot(std::iter::empty(), 1), None);
++    }
++
++    #[test]
++    fn pool_admission_bounds_memory_and_object_count() {
++        assert!(can_retain(RETAINED_BYTES - 1, RETAINED_SLOTS - 1, 1));
++        assert!(!can_retain(RETAINED_BYTES - 1, RETAINED_SLOTS - 1, 2));
++        assert!(!can_retain(0, RETAINED_SLOTS, 0));
++        assert!(!can_retain(u64::MAX, 0, 1));
++    }
++
++    #[test]
++    fn the_gate_sends_only_what_clears_it() {
+         // Unset and 0 keep every upload on the original path.
+         assert!(!gate(None, 4096));
+         // 1 means every non-empty upload, which is what the first version did.
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -16916,8 +16916,13 @@
+             let read_now = read_now || shot.is_some();
+             let slot = if late_free_present() && !read_now {
+                 let finished = FINISHED.load(Ordering::Acquire);
+-                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+-                    let list = self.new_list().ok()?;
++                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
++                    // Cap in-flight present allocators. The existing synchronous
++                    // path below provides backpressure rather than allocating forever.
++                    if p.ahead.len() >= 8 {
++                        return None;
++                    }
++                    let list = self.new_list().ok()?;
+                     list.close();
+                     p.ahead.push((list, 0));
+                     Some(p.ahead.len() - 1)
