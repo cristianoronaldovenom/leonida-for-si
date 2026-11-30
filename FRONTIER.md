@@ -34,7 +34,7 @@ CI runs on Windows and publishes a receipt if all build/test gates pass. GitHub-
 2. Hardware: synthetic GPU smoke on each actual PC, then vendor-specific driver and shader model verification.
 3. Runtime: separately measure application stability, frame time and VRAM on authorized software only. No title artifacts or derived game data are committed.
 
-The parent repository retains the historical patches for review; they are not used by the Frontier build. The only active engine change is frontier-patches/shader-cache-prefix.patch. Upstream GPL-3.0-or-later licensing applies to the native code and built executable.
+The parent repository retains the historical patches for review; they are not used by the Frontier build. Active patches are frontier-patches/shader-cache-prefix.patch and frontier-patches/upstream-lint-fixes.patch. The second addresses the three failures found in Windows CI run 46511808671: two unused diagnostic/reference items and one test-only manual divisibility check. Strict Clippy gates are retained. A fresh run must confirm whether more issues remain. Upstream GPL-3.0-or-later licensing applies to the native code and built executable.
 
 ## Performance and hardware integration
 

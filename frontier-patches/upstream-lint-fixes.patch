@@ -1,0 +1,40 @@
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -110,8 +110,9 @@
+     #[cfg(test)]
+     pub selects: usize,
+     /// Each loop's iteration limit, by header in block order.
+-    #[cfg(test)]
+-    pub loop_caps: Vec<u32>,
++    #[cfg(test)]
++    #[allow(dead_code)] // Retain the diagnostic field for focused translator tests.
++    pub loop_caps: Vec<u32>,
+ }
+ 
+ pub(crate) struct Parts<'a> {
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -7194,7 +7194,8 @@
+ 
+     /// The latest asking after which a range that holds `[from, to)` was
+     /// taken whole (0: none is known). The caller holds `copy_lock`.
+-    fn ranged(&self, from: usize, to: usize) -> u64 {
++    #[allow(dead_code)] // Retain the reference implementation for range tests.
++    fn ranged(&self, from: usize, to: usize) -> u64 {
+         let (slots, memo) = self.ranged_parts(from, to);
+         slots.max(memo)
+     }
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -5089,7 +5089,7 @@
+             seed ^= seed << 13;
+             seed ^= seed >> 17;
+             seed ^= seed << 5;
+-            if seed % 3 == 0 && !held.is_empty() {
++            if seed.is_multiple_of(3) && !held.is_empty() {
+                 ring.give_back(held.pop_front().unwrap());
+                 continue;
+             }

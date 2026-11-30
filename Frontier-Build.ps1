@@ -56,12 +56,16 @@ $toolchain = $version + '-' + $triple
 $overlay = Join-Path $root 'frontier-patches/shader-cache-prefix.patch'
 if (-not (Test-Path -LiteralPath $overlay -PathType Leaf)) { throw 'Missing Frontier engine overlay.' }
 $overlayHash = (Get-FileHash -LiteralPath $overlay -Algorithm SHA256).Hash
+$lintPatch = Join-Path $root 'frontier-patches/upstream-lint-fixes.patch'
+$lintPatchHash = (Get-FileHash -LiteralPath $lintPatch -Algorithm SHA256).Hash
 $worktree = Join-Path $target ('source-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $target | Out-Null
 Invoke-Checked $git @('-C', $source, 'worktree', 'add', '--detach', $worktree, $pin)
 try {
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $overlay)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $overlay)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $lintPatch)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $lintPatch)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -86,6 +90,7 @@ try {
     $receipt = [ordered]@{
         upstreamCommit = $pin
         engineOverlaySha256 = $overlayHash
+        upstreamLintPatchSha256 = $lintPatchHash
         toolchain = $toolchain
         binarySha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
         workspaceValidationPassed = [bool]$Validate
