@@ -1,6 +1,6 @@
 # Windows PC compatibility tools
 
-Two different projects are represented in this upload: the browser sandbox metadata (package.json) and native Rust patch files. Neither complete source tree is currently tracked. These tools do not supply either missing project, run a game, or establish FPS.
+Two different projects are represented in this upload: the browser sandbox metadata (package.json) and native Rust patch files. The native baseline is now the pinned upstream submodule. The browser source and the legacy Leonida source remain absent. These tools do not supply either missing project, run a game, or establish FPS.
 
 ## Diagnostics (Windows PowerShell 5.1 or PowerShell 7)
 
@@ -13,7 +13,7 @@ The report lists the OS, CPU, RAM, GPU names/drivers, loader presence, PATH tool
 
 ## Repair scripts
 
-The nine existing fix*.ps1 scripts accept -SourceRoot and -CheckOnly. The default selects the nested leonida workspace if it exists, otherwise the script directory. Their original text replacement logic and expected anchors remain unchanged.
+The nine existing fix*.ps1 scripts accept -SourceRoot and -CheckOnly. The legacy repair scripts still select the nested leonida workspace if it exists, otherwise the script directory. They intentionally do not target VIctory-NVIDIA: their anchors and crate names differ. Their original text replacement logic and expected anchors remain unchanged.
 
     .\fixmenu.ps1 -SourceRoot 'D:\Projects\leonida' -CheckOnly
 
@@ -21,7 +21,7 @@ CheckOnly validates the individual script's anchors without writing. It is not a
 
 ## Required validation after restoring source
 
-- Build on x64 Windows with the original Rust toolchain and dependencies. Test Windows 10 and 11 separately.
+- Build on x64 Windows with the pinned VIctory-NVIDIA Rust toolchain and dependencies. Test Windows 10 and 11 separately.
 - Test actual device creation and rendering on NVIDIA, AMD and Intel adapters; do not infer support from driver names or DLL presence.
 - Test resize, Alt+Enter, borderless/fullscreen, DPI scaling, multiple monitors, device loss and recovery.
 - Measure frame times, VRAM usage and shader-cache cold/warm behavior on the same scene before and after changes.

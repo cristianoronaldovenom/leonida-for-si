@@ -65,12 +65,18 @@ foreach ($tool in @('git.exe','rustc.exe','cargo.exe','node.exe','npm.cmd')) {
     else { Add-Finding $tool 'info' 'Found on PATH; version and toolchain target not verified.' }
 }
 if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
-    $nested = Join-Path $repo 'leonida'
-    $SourceRoot = if (Has-File $nested 'Cargo.toml') { $nested } else { $repo }
+    $SourceRoot = Join-Path $repo 'upstream/VIctory-NVIDIA'
 }
-$nativeReady = (Has-File $SourceRoot 'Cargo.toml') -and
+$victoryReady = (Has-File $SourceRoot 'Cargo.toml') -and
+    (Has-File $SourceRoot 'crates/victory-gpu/Cargo.toml') -and
+    (Has-File $SourceRoot 'crates/victory-hle/Cargo.toml')
+$legacyReady = (Has-File $SourceRoot 'Cargo.toml') -and
     (Has-File $SourceRoot 'crates/leonida-gpu/Cargo.toml') -and
     (Has-File $SourceRoot 'crates/leonida-hle/Cargo.toml')
+$nativeReady = $victoryReady -or $legacyReady
+if ($victoryReady) { Add-Finding 'VIctory-NVIDIA' 'info' 'Expected upstream manifests found; build not verified.' }
+elseif ($legacyReady) { Add-Finding 'VIctory-NVIDIA' 'warning' 'Legacy Leonida checkout, not the pinned VIctory-NVIDIA base.' }
+else { Add-Finding 'VIctory-NVIDIA' 'blocked' 'Initialize the upstream submodule or supply its source directory.' }
 $browserReady = (Has-File $repo 'src/main.ts') -and (Has-File $repo 'src/ui/styles.css')
 if ($nativeReady) { Add-Finding 'Native Rust sources' 'info' 'Expected manifests found; compilation not verified.' }
 else { Add-Finding 'Native Rust sources' 'blocked' 'Missing Cargo workspace or crate manifests. Supply the original source checkout with -SourceRoot.' }
@@ -108,6 +114,8 @@ if (-not [string]::IsNullOrWhiteSpace($PatchPath)) {
 }
 $report = [pscustomobject]@{
     nativeSourcePresent = $nativeReady
+    victorySourcePresent = $victoryReady
+    legacySourcePresent = $legacyReady
     browserSourcePresent = $browserReady
     patchCheck = $patchState
     findings = $findings.ToArray()

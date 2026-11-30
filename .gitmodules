@@ -1,0 +1,3 @@
+[submodule "upstream/VIctory-NVIDIA"]
+	path = upstream/VIctory-NVIDIA
+	url = https://github.com/trustno1-coder/VIctory-NVIDIA.git
