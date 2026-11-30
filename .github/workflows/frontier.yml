@@ -11,6 +11,17 @@ concurrency:
   group: frontier-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 jobs:
+  dependency-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Compile and run standalone Rust dependency tests
+        run: |
+          rustc --edition=2021 --test -D warnings frontier-v2/graph.rs -o /tmp/frontier-graph-tests
+          /tmp/frontier-graph-tests
   release-build:
     runs-on: windows-latest
     timeout-minutes: 90

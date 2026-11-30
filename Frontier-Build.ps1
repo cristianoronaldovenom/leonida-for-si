@@ -121,6 +121,16 @@ try {
     $textureHash = (Get-FileHash -LiteralPath $normalizedTexture -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedTexture)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedTexture)
+    $graphPatch = Join-Path $root 'frontier-patches/v2-graph-integration.patch'
+    $normalizedGraph = Join-Path $patchDirectory 'v2-graph-integration.patch'
+    [IO.File]::WriteAllText($normalizedGraph, [IO.File]::ReadAllText($graphPatch).Replace($crlf, $lf), $utf8)
+    $graphPatchHash = (Get-FileHash -LiteralPath $normalizedGraph -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedGraph)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedGraph)
+    $graphSource = Join-Path $root 'frontier-v2/graph.rs'
+    $graphDestination = Join-Path $worktree 'crates/victory-gpu/src/host/frontier_graph.rs'
+    [IO.File]::WriteAllText($graphDestination, [IO.File]::ReadAllText($graphSource).Replace($crlf, $lf), $utf8)
+    $graphSourceHash = (Get-FileHash -LiteralPath $graphDestination -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -157,6 +167,8 @@ try {
         presentPipelineStabilityPatchSha256 = $stabilityHash
         workerCapacityPatchSha256 = $capacityHash
         textureStreamingPatchSha256 = $textureHash
+        v2GraphPatchSha256 = $graphPatchHash
+        v2GraphSourceSha256 = $graphSourceHash
         toolchain = $toolchain
         binarySha256 = $binaryHash
         workspaceValidationPassed = [bool]($Validate -or $ValidateOnly)

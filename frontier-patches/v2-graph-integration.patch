@@ -1,0 +1,110 @@
+diff --git a/crates/victory-gpu/src/host/two_queues.rs b/crates/victory-gpu/src/host/two_queues.rs
+--- a/crates/victory-gpu/src/host/two_queues.rs
++++ b/crates/victory-gpu/src/host/two_queues.rs
+@@ -54,7 +54,10 @@
+ 
+ use std::collections::{HashMap, VecDeque};
+ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+-use std::sync::{Mutex, OnceLock};
++use std::sync::{Mutex, OnceLock};
++
++#[path = "frontier_graph.rs"]
++pub(super) mod frontier_graph;
+ 
+ /// The list type of a title queue whose work would go to the compute queue.
+ pub(crate) const COMPUTE: u32 = 2;
+@@ -376,7 +379,38 @@
+     }
+ }
+ 
+-static PLAN: Mutex<Option<Plan>> = Mutex::new(None);
++static PLAN: Mutex<Option<Plan>> = Mutex::new(None);
++
++// Separate conservative V2 shadow model. It does not submit GPU work.
++static GRAPH: Mutex<Option<frontier_graph::Graph>> = Mutex::new(None);
++static GRAPH_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
++
++fn graph_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("FRONTIER_GRAPH_PLAN").is_some_and(|v| v == "1"))
++}
++
++fn graph_place(ask: &Ask<'_>, finished: u64) {
++    if !graph_enabled() { return; }
++    use frontier_graph::{Access, Queue, Use};
++    // Legacy state metadata is not a complete access declaration. Treat
++    // known texture accesses as exclusive and unknown/global effects as opaque.
++    let opaque = ask.title.is_none() || ask.card || ask.steps || ask.tiles || ask.holds != 0;
++    let queue = if ask.title == Some(COMPUTE) && !opaque { Queue::Compute } else { Queue::Direct };
++    let uses: Vec<_> = ask.textures.iter().map(|&resource| Use { resource, access: Access::Write }).collect();
++    let mut state = GRAPH.lock().unwrap_or_else(|e| e.into_inner());
++    let graph = state.get_or_insert_with(frontier_graph::Graph::default);
++    graph.retire_prefix(finished);
++    if let Some(plan) = graph.plan(ask.number, queue, &uses, opaque, ask.after) {
++        debug_assert!(plan.signal > 0);
++        GRAPH_STATS[0].fetch_add(1, Relaxed);
++        GRAPH_STATS[1].fetch_add(u64::from(plan.queue == Queue::Compute), Relaxed);
++        GRAPH_STATS[2].fetch_add(plan.waits.iter().filter(|&&v| v != 0).count() as u64, Relaxed);
++        GRAPH_STATS[3].fetch_add(u64::from(plan.serialized), Relaxed);
++    } else {
++        GRAPH_STATS[4].fetch_add(1, Relaxed);
++    }
++}
+ 
+ /// Since the last frame line: submissions by the title queue's type (direct,
+ /// compute, copy, ours or not known); lists of the compute queues'; of
+@@ -405,8 +439,9 @@
+         textures: &probe.textures,
+         after: probe.title.map_or(0, |t| t.1),
+     };
+-    let placed = {
+-        let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
++    graph_place(&ask, finished);
++    let placed = {
++        let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
+         plan.get_or_insert_with(Plan::default).place(&ask, finished)
+     };
+     let by = match title {
+@@ -443,7 +478,13 @@
+     if !on() {
+         return;
+     }
+-    let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
++    if graph_enabled() {
++        let [planned, compute_candidates, waits, barriers, rejected] =
++            std::array::from_fn(|i| GRAPH_STATS[i].swap(0, Relaxed));
++        tracing::info!(planned, compute_candidates, waits, barriers, rejected,
++            "Frontier V2 shadow dependency graph (no GPU queue changes)");
++    }
++    let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+     let waits: f64 = s[WAITS..].iter().sum();
+     tracing::info!(
+         "two host queues, planned per frame (VICTORY_ASYNC_QUEUE; everything runs on the direct queue): submissions of the \
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -5161,12 +5161,18 @@
+ /// descriptor slots, upload
+ /// memory and scratch chunks are held until then, and a frame's lists held
+ /// all at once ran the slots out before (run 45).
+-fn late_most() -> usize {
+-    static MOST: OnceLock<usize> = OnceLock::new();
+-    *MOST.get_or_init(|| {
+-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+-    })
+-}
++fn late_most() -> usize {
++    static CONFIG: OnceLock<(usize, bool)> = OnceLock::new();
++    let (base, adaptive) = *CONFIG.get_or_init(|| {
++        let explicit = std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok());
++        let adaptive = explicit.is_none() && std::env::var_os("FRONTIER_ADAPTIVE_FLIGHTS").is_some_and(|v| v == "1");
++        (explicit.unwrap_or(256), adaptive)
++    });
++    two_queues::frontier_graph::flight_limit(
++        base, adaptive, adaptive && crate::residency::small_host_ram(),
++        adaptive && crate::residency::pressured(),
++    )
++}
+ 
+ /// Whether a submission with bottom-of-pipe writes may fly
+ /// (`VICTORY_LATE_WAIT_WRITES=0`: it is settled as soon as it is sent, so
