@@ -63,7 +63,7 @@ diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
  /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
  /// without the pool.
  fn give_chunks(chunks: Vec<(Chunk, u64)>) {
-@@ -3651,17 +3676,13 @@
+@@ -3651,21 +3676,14 @@
                  } else {
                      SPARE_MOST
                  };
@@ -73,17 +73,23 @@ diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
              } else {
                  Some(chunk)
              };
-             match back {
+-            match back {
 -                None => {
 -                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
 -                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
 -                }
 -                Some(chunk) => {
-+                None => {}
-+                Some(chunk) => {
-                     ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                     ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                     freed.push(chunk);
+-                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+-                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+-                    freed.push(chunk);
++            if let Some(chunk) = back {
++                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
++                ALIVE[2].fetch_sub(size, Ordering::Relaxed);
++                freed.push(chunk);
+-                }
+             }
+         }
+     }
 @@ -3707,13 +3728,9 @@
          SPARE_MOST
      };
