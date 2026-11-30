@@ -67,3 +67,7 @@ The native patch routes lost-device HRESULTs through the existing GPU failure re
 CI now runs release compilation and strict validation independently. Previous lint failure copystat::mb is addressed by a scoped allowance. Full Windows and physical GPU qualification remain required.
 
 Worker reservations now use the number of general-purpose threads actually started. If none start, the existing synchronous path remains usable instead of indefinitely queueing unserviceable jobs. Each queue owns its reservation accounting. Copy-queue CPU fallback validates the fence value before allowing DIRECT consumption, rejecting the device-loss sentinel. Added queue-level reserve test; no FPS gain is asserted.
+
+## Texture streaming integrity
+
+The optional ahead-of-frame texture COPY path now applies atomic in-flight reservations to every admitted texture, not just when contention is reported. Host memory pressure rejects new speculative claims (existing pending jobs remain available). Worker startup retains the usable queue when only one worker starts. A batch cannot mark texture uploads complete, flip descriptors, or release staging unless its GPU fence completed; failed copies stop via the existing GPU failure reporter. Added concurrent reservation and fence-sentinel unit tests. This is a correctness fix; the cap may reduce speculative overlap and needs real GPU profiling.

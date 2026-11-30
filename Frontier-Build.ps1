@@ -115,6 +115,12 @@ try {
     $capacityHash = (Get-FileHash -LiteralPath $normalizedCapacity -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedCapacity)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedCapacity)
+    $texturePatch = Join-Path $root 'frontier-patches/texture-streaming-integrity.patch'
+    $normalizedTexture = Join-Path $patchDirectory 'texture-streaming-integrity.patch'
+    [IO.File]::WriteAllText($normalizedTexture, [IO.File]::ReadAllText($texturePatch).Replace($crlf, $lf), $utf8)
+    $textureHash = (Get-FileHash -LiteralPath $normalizedTexture -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedTexture)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedTexture)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -150,6 +156,7 @@ try {
         copyQueuePressurePatchSha256 = $copyPressureHash
         presentPipelineStabilityPatchSha256 = $stabilityHash
         workerCapacityPatchSha256 = $capacityHash
+        textureStreamingPatchSha256 = $textureHash
         toolchain = $toolchain
         binarySha256 = $binaryHash
         workspaceValidationPassed = [bool]($Validate -or $ValidateOnly)
