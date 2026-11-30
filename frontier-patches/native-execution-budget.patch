@@ -1,0 +1,257 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -769,7 +769,10 @@
+             }
+             match event.map(|e| HANDLE(e as *mut _)) {
+                 Some(e) if fence.SetEventOnCompletion(asked, e).is_ok() => {
+-                    WaitForSingleObject(e, INFINITE);
++                    let status = WaitForSingleObject(e, INFINITE);
++                    if status != WAIT_OBJECT_0 {
++                        fail(format_args!("CPU residency wait {asked} failed: {status:?}"));
++                    }
+                 }
+                 _ => {
+                     while fence.GetCompletedValue() < asked {
+@@ -779,8 +782,13 @@
+             }
+         }
+     }
+-    if let Ok(device) = asker.cast::<ID3D12Device>()
+-        && let Err(e) = mapped(&device)
++    // SAFETY: the residency fence is still owned by LATER.
++    let completed = unsafe { fence.GetCompletedValue() };
++    if !fence_reached(completed, asked) {
++        fail(format_args!("{}", fence_short("CPU residency", completed, asked)));
++    }
++    if let Ok(device) = asker.cast::<ID3D12Device>()
++        && let Err(e) = mapped(&device)
+     {
+         tracing::warn!(error = %e, "new memory not waited for until it is mapped");
+     }
+@@ -812,10 +820,16 @@
+     let Some(Some((_, fence))) = LATER.get() else { return };
+     // SAFETY: our fence and a live queue.
+     unsafe {
+-        if fence.GetCompletedValue() < asked {
+-            let _ = queue.Wait(fence, asked);
+-            LATER_STATS[5].fetch_add(1, Ordering::Relaxed);
+-        }
++        let completed = fence.GetCompletedValue();
++        if completed == u64::MAX {
++            fail(format_args!("{}", fence_short("GPU residency", completed, asked)));
++        }
++        if completed < asked {
++            if let Err(e) = queue.Wait(fence, asked) {
++                fail(format_args!("GPU queue residency wait {asked} failed: {e}"));
++            }
++            LATER_STATS[5].fetch_add(1, Ordering::Relaxed);
++        }
+     }
+ }
+ 
+@@ -9864,10 +9878,13 @@
+         // under the submission lock, in the order of this thread's sends.
+         let signalled = unsafe {
+             let mut from = 0;
+-            for to in cuts.into_iter().chain([h.lists.len()]) {
+-                self.queue.ExecuteCommandLists(&h.lists[from..to]);
+-                from = to;
+-            }
++            for to in cuts.into_iter().chain([h.lists.len()]) {
++                if to > from {
++                    before_send(&self.queue);
++                    self.queue.ExecuteCommandLists(&h.lists[from..to]);
++                    from = to;
++                }
++            }
+             self.queue.Signal(&self.fence, h.fence)
+         };
+         awake::sent(&self.device);
+@@ -10549,7 +10566,9 @@
+                 && let Some((fence, value)) = card_steps::put_off::send(&self.device, &self.fence, *submitted - 1, fills)
+             {
+                 // SAFETY: a live fence its thread always signals.
+-                let _ = unsafe { self.queue.Wait(&fence, value) };
++                if let Err(e) = unsafe { self.queue.Wait(&fence, value) } {
++                    fail(format_args!("deferred card fill wait {value} failed: {e}"));
++                }
+             }
+             if !put_beside.is_empty() {
+                 beside::send(&self.device, &self.queue, runs, &put_beside);
+@@ -10557,11 +10576,13 @@
+             // SAFETY: closed lists; the fence is ours.
+             let signalled = unsafe {
+                 let mut from = 0;
+-                for to in cuts.into_iter().chain([lists.len()]) {
+-                    before_send(&self.queue);
+-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+-                    from = to;
+-                }
++                for to in cuts.into_iter().chain([lists.len()]) {
++                    if to > from {
++                        before_send(&self.queue);
++                        self.queue.ExecuteCommandLists(&lists[from..to]);
++                        from = to;
++                    }
++                }
+                 self.queue.Signal(&self.fence, *submitted)
+             };
+             awake::sent(&self.device);
+diff --git a/crates/victory-gpu/src/host/upq.rs b/crates/victory-gpu/src/host/upq.rs
+--- a/crates/victory-gpu/src/host/upq.rs
++++ b/crates/victory-gpu/src/host/upq.rs
+@@ -48,7 +48,38 @@
+ 
+ const RETAINED_BYTES: u64 = 256 << 20;
+ // Bound allocator/list objects too, not only their bounce buffers.
+-const RETAINED_SLOTS: usize = 32;
++const RETAINED_SLOTS: usize = 32;
++static ACTIVE_BYTES: AtomicU64 = AtomicU64::new(0);
++const MAX_ACTIVE: u64 = 512 << 20;
++
++fn active_limit() -> u64 {
++    static LIMIT: OnceLock<u64> = OnceLock::new();
++    *LIMIT.get_or_init(|| {
++        std::env::var("FRONTIER_COPY_ACTIVE_MIB").ok()
++            .and_then(|s| s.trim().parse::<u64>().ok())
++            .filter(|&m| (4..=512).contains(&m))
++            .map_or(MAX_ACTIVE, |m| m << 20)
++    })
++}
++
++// The reservation is attached to the slot through DIRECT fence retirement.
++struct Reservation<'a> {
++    bytes: u64,
++    active: &'a AtomicU64,
++}
++impl<'a> Reservation<'a> {
++    fn take(active: &'a AtomicU64, bytes: u64, limit: u64) -> Option<Self> {
++        active.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
++            used.checked_add(bytes).filter(|&next| next <= limit)
++        }).ok()?;
++        Some(Self { bytes, active })
++    }
++}
++impl Drop for Reservation<'_> {
++    fn drop(&mut self) {
++        self.active.fetch_sub(self.bytes, Ordering::AcqRel);
++    }
++}
+ 
+ // Prefer the smallest already sufficient buffer; otherwise grow the largest
+ // inadequate buffer. Every candidate has completed its DIRECT fence.
+@@ -71,7 +102,8 @@
+ pub(super) struct Slot {
+     allocator: ID3D12CommandAllocator,
+     list: ID3D12GraphicsCommandList,
+-    bounce: Option<(ID3D12Resource, u64)>,
++    bounce: Option<(ID3D12Resource, u64)>,
++    reservation: Option<Reservation<'static>>,
+ }
+ 
+ impl Slot {
+@@ -139,12 +171,16 @@
+         return None;
+     }
+     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+-    let q = guard.get_or_insert_with(|| make_queue(&host.device)).as_mut()?;
++    let q = guard.get_or_insert_with(|| make_queue(&host.device)).as_mut()?;
++    let best = best_slot(q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)), total);
++    let capacity = best.and_then(|i| q.free[i].bounce.as_ref().map(|b| b.1))
++        .filter(|&bytes| bytes >= total).unwrap_or_else(|| bounce_size(total));
++    // No GPU allocation or slot removal when the live budget is exhausted.
++    let reservation = Reservation::take(&ACTIVE_BYTES, capacity, active_limit())?;
+     // SAFETY: free slots have completed their drawing fence; caller retains sources.
+     let made = unsafe {
+         (|| -> windows::core::Result<Slot> {
+-            let best = best_slot(q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)), total);
+-            let mut slot = match best.map(|index| q.free.swap_remove(index)) {
++            let mut slot = match best.map(|index| q.free.swap_remove(index)) {
+                 Some(slot) => {
+                     q.free_bytes -= slot.bounce.as_ref().map_or(0, |b| b.1);
+                     slot
+@@ -157,7 +193,8 @@
+                     Slot {
+                         allocator,
+                         list,
+-                        bounce: None,
++                        bounce: None,
++                        reservation: None,
+                     }
+                 }
+             };
+@@ -167,13 +204,15 @@
+                 let buffer = host.uav_buffer(size).ok_or_else(windows::core::Error::empty)?;
+                 slot.bounce = Some((buffer, size));
+             }
+-            let bounce = slot.bounce().unwrap();
+-            slot.allocator.Reset()?;
++            slot.reservation = Some(reservation);
++            let bounce = slot.bounce().unwrap();
++            slot.allocator.Reset()?;
+             slot.list.Reset(&slot.allocator, None)?;
+             slot.list.CopyBufferRegion(bounce, 0, source, 0, total);
+             slot.list.Close()?;
+             let list = slot.list.cast()?;
+-            q.queue.ExecuteCommandLists(&[Some(list)]);
++            super::before_send(&q.queue);
++            q.queue.ExecuteCommandLists(&[Some(list)]);
+             q.sent += 1;
+             // After Execute, failure must never return a live slot to the pool.
+             if let Err(e) = q.queue.Signal(&q.fence, q.sent) {
+@@ -204,8 +243,9 @@
+ }
+ 
+ /// Called only after the plan's DIRECT fence, which follows the COPY fence.
+-pub(super) fn give_back(slot: Slot) {
+-    let bytes = slot.bounce.as_ref().map_or(0, |b| b.1);
++pub(super) fn give_back(mut slot: Slot) {
++    drop(slot.reservation.take());
++    let bytes = slot.bounce.as_ref().map_or(0, |b| b.1);
+     if bytes > RETAINED_BYTES {
+         return; // Never pooled; release without holding the shared queue lock.
+     }
+@@ -268,7 +308,41 @@
+     use super::*;
+ 
+     #[test]
+-    fn best_fit_uses_smallest_sufficient_and_largest_undersized() {
++    fn active_reservations_follow_lifetime_and_reject_oversubscription() {
++        let active = AtomicU64::new(0);
++        let a = Reservation::take(&active, 4, 8).unwrap();
++        let b = Reservation::take(&active, 4, 8).unwrap();
++        assert!(Reservation::take(&active, 1, 8).is_none());
++        drop(a);
++        assert_eq!(active.load(Ordering::Acquire), 4);
++        let c = Reservation::take(&active, 4, 8).unwrap();
++        drop(b);
++        drop(c);
++        assert_eq!(active.load(Ordering::Acquire), 0);
++        assert!(Reservation::take(&active, u64::MAX, 8).is_none());
++    }
++
++    #[test]
++    fn active_reservations_are_atomic_between_threads() {
++        let active = AtomicU64::new(0);
++        let ready = std::sync::Barrier::new(8);
++        let passed = AtomicU64::new(0);
++        std::thread::scope(|scope| {
++            for _ in 0..8 {
++                scope.spawn(|| {
++                    let claim = Reservation::take(&active, 4, 16);
++                    if claim.is_some() { passed.fetch_add(1, Ordering::Relaxed); }
++                    ready.wait();
++                    drop(claim);
++                });
++            }
++        });
++        assert_eq!(passed.load(Ordering::Relaxed), 4);
++        assert_eq!(active.load(Ordering::Acquire), 0);
++    }
++
++    #[test]
++    fn best_fit_uses_smallest_sufficient_and_largest_undersized() {
+         assert_eq!(best_slot([16, 4, 8].into_iter(), 6), Some(2));
+         assert_eq!(best_slot([16, 4, 8].into_iter(), 16), Some(0));
+         assert_eq!(best_slot([16, 4, 8].into_iter(), 17), Some(0));

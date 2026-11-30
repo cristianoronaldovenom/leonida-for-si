@@ -131,6 +131,12 @@ try {
     $graphDestination = Join-Path $worktree 'crates/victory-gpu/src/host/frontier_graph.rs'
     [IO.File]::WriteAllText($graphDestination, [IO.File]::ReadAllText($graphSource).Replace($crlf, $lf), $utf8)
     $graphSourceHash = (Get-FileHash -LiteralPath $graphDestination -Algorithm SHA256).Hash
+    $executionPatch = Join-Path $root 'frontier-patches/native-execution-budget.patch'
+    $normalizedExecution = Join-Path $patchDirectory 'native-execution-budget.patch'
+    [IO.File]::WriteAllText($normalizedExecution, [IO.File]::ReadAllText($executionPatch).Replace($crlf, $lf), $utf8)
+    $executionHash = (Get-FileHash -LiteralPath $normalizedExecution -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedExecution)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedExecution)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -169,6 +175,7 @@ try {
         textureStreamingPatchSha256 = $textureHash
         v2GraphPatchSha256 = $graphPatchHash
         v2GraphSourceSha256 = $graphSourceHash
+        nativeExecutionPatchSha256 = $executionHash
         toolchain = $toolchain
         binarySha256 = $binaryHash
         workspaceValidationPassed = [bool]($Validate -or $ValidateOnly)
