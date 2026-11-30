@@ -47,14 +47,13 @@ diff --git a/crates/victory-gpu/src/host/upq.rs b/crates/victory-gpu/src/host/up
              })
          })()
      };
-@@ -120,4 +137,5 @@
+@@ -120,9 +137,13 @@
      // SAFETY: free slots have completed their drawing fence; caller retains sources.
      let made = unsafe {
          (|| -> windows::core::Result<Slot> {
 -            let mut slot = match q.free.pop() {
 +            let best = best_slot(q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)), total);
 +            let mut slot = match best.map(|index| q.free.swap_remove(index)) {
-@@ -124,5 +142,8 @@
 -                Some(slot) => slot,
 -                None => {
 +                Some(slot) => {
