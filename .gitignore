@@ -5,3 +5,4 @@ dist/
 !docs/screenshots/*.log
 .DS_Store
 test-results/
+/frontier-build/

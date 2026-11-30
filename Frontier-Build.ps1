@@ -1,0 +1,87 @@
+#requires -Version 5.1
+[CmdletBinding()]
+param(
+    [switch]$Initialize,
+    [switch]$Validate,
+    [switch]$GpuSmoke
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$root = $PSScriptRoot
+$relative = 'upstream/VIctory-NVIDIA'
+$source = Join-Path $root $relative
+$target = Join-Path $root 'frontier-build'
+$oldReceipt = Join-Path $target 'build-receipt.json'
+if (Test-Path -LiteralPath $oldReceipt) { Remove-Item -LiteralPath $oldReceipt -Force }
+function Invoke-Checked {
+    param([string]$Program, [string[]]$Arguments)
+    & $Program @Arguments
+    if ($LASTEXITCODE -ne 0) { throw ('{0} failed with exit code {1}' -f $Program, $LASTEXITCODE) }
+}
+function Find-RequiredTool([string]$Name) {
+    $tool = Get-Command $Name -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    return $tool.Source
+}
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or -not [Environment]::Is64BitOperatingSystem) {
+    throw 'Frontier builds are supported only on 64-bit Windows.'
+}
+$architecture = $env:PROCESSOR_ARCHITECTURE
+if ($architecture -ne 'AMD64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
+    throw 'Use a native x64 Windows PowerShell session; ARM64 is not qualified.'
+}
+$git = Find-RequiredTool 'git.exe'
+$rustup = Find-RequiredTool 'rustup.exe'
+$cargo = Find-RequiredTool 'cargo.exe'
+$entry = @(Invoke-Checked $git @('-C', $root, 'ls-tree', 'HEAD', '--', $relative))
+if ($entry.Count -ne 1 -or $entry[0] -notmatch '^160000 commit ([0-9a-f]{40})\s') {
+    throw 'Cannot identify the committed upstream Git submodule pin.'
+}
+$pin = $Matches[1]
+if ($Initialize -and -not (Test-Path -LiteralPath (Join-Path $source 'Cargo.toml') -PathType Leaf)) {
+    Invoke-Checked $git @('-C', $root, 'submodule', 'update', '--init', '--', $relative)
+}
+if (-not (Test-Path -LiteralPath (Join-Path $source 'Cargo.toml') -PathType Leaf)) {
+    throw 'Upstream source is absent. Run this script with -Initialize, or initialize the Git submodule first.'
+}
+$actual = @(Invoke-Checked $git @('-C', $source, 'rev-parse', 'HEAD'))
+if ($actual.Count -ne 1 -or $actual[0] -ne $pin) { throw 'Upstream checkout differs from the committed revision. Refusing an ambiguous build.' }
+$dirty = @(Invoke-Checked $git @('-C', $source, 'status', '--porcelain', '--untracked-files=normal'))
+if ($dirty.Count -ne 0) { throw 'Upstream source has uncommitted changes. Preserve them separately before building Frontier.' }
+$manifest = Join-Path $source 'rust-toolchain.toml'
+$channel = Select-String -LiteralPath $manifest -Pattern '^\s*channel\s*=\s*"([0-9.]+)"\s*$' | Select-Object -First 1
+if ($null -eq $channel) { throw 'Cannot read pinned Rust toolchain version.' }
+$version = $channel.Matches[0].Groups[1].Value
+$triple = 'x86_64-pc-windows-msvc'
+$toolchain = $version + '-' + $triple
+Push-Location -LiteralPath $source
+try {
+    if ($Initialize) {
+        Invoke-Checked $rustup @('toolchain','install',$toolchain,'--profile','minimal','--component','clippy','--component','rustfmt')
+    }
+    Invoke-Checked $rustup @('run',$toolchain,'rustc','--version')
+    $common = @('+' + $toolchain)
+    $destination = @('--target', $triple, '--target-dir', $target)
+    if ($Validate) {
+        Invoke-Checked $cargo ($common + @('clippy','--workspace','--all-targets','--locked') + $destination + @('--','-D','warnings'))
+        Invoke-Checked $cargo ($common + @('clippy','--workspace','--all-targets','--all-features','--locked') + $destination + @('--','-D','warnings'))
+        Invoke-Checked $cargo ($common + @('test','--workspace','--locked') + $destination)
+    }
+    Invoke-Checked $cargo ($common + @('build','--release','--locked','-p','victory') + $destination)
+    $exe = Join-Path $target "$triple/release/victory.exe"
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Release binary not found.' }
+    Invoke-Checked $exe @('--help')
+    if ($GpuSmoke) {
+        Invoke-Checked $cargo ($common + @('run','--release','--locked','-p','victory-gpu','--example','list_memory') + $destination + @('--','--smoke'))
+    }
+    $receipt = [ordered]@{
+        upstreamCommit = $pin
+        toolchain = $toolchain
+        binarySha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+        workspaceValidationPassed = [bool]$Validate
+        cliSmokePassed = $true
+        gpuSmokePassed = [bool]$GpuSmoke
+        gameCompatibilityVerified = $false
+    }
+    $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $target 'build-receipt.json') -Encoding UTF8
+    Write-Host ('Built: ' + $exe)
+} finally { Pop-Location }
