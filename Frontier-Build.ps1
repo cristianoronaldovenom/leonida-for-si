@@ -82,6 +82,12 @@ try {
     $renderPatchHash = (Get-FileHash -LiteralPath $normalizedRender -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedRender)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedRender)
+    $memoryPatch = Join-Path $root 'frontier-patches/recycler-pressure.patch'
+    $normalizedMemory = Join-Path $patchDirectory 'recycler-pressure.patch'
+    [IO.File]::WriteAllText($normalizedMemory, [IO.File]::ReadAllText($memoryPatch).Replace($crlf, $lf), $utf8)
+    $memoryPatchHash = (Get-FileHash -LiteralPath $normalizedMemory -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedMemory)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedMemory)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -108,6 +114,7 @@ try {
         engineOverlaySha256 = $overlayHash
         upstreamLintPatchSha256 = $lintPatchHash
         renderQueuePatchSha256 = $renderPatchHash
+        recyclerPressurePatchSha256 = $memoryPatchHash
         toolchain = $toolchain
         binarySha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
         workspaceValidationPassed = [bool]$Validate

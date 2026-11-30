@@ -1,0 +1,290 @@
+diff --git a/crates/victory-gpu/src/host/recycle.rs b/crates/victory-gpu/src/host/recycle.rs
+--- a/crates/victory-gpu/src/host/recycle.rs
++++ b/crates/victory-gpu/src/host/recycle.rs
+@@ -34,113 +34,164 @@
+ const LARGEST: u64 = 16 << 20;
+ /// Bytes kept of one kind at most; past that new buffers are not kept.
+ const MOST: u64 = 1 << 30;
+-/// Unheld this long: let go.
+-const IDLE_MS: u64 = 30_000;
+-
+-#[derive(Clone, Copy)]
+-pub(crate) enum Kind {
+-    /// [`super::Host::shared_buffer`]: system memory, CPU mapped.
+-    Shared = 0,
+-    /// [`super::Host::upload_buffer`].
+-    Upload = 1,
+-    /// [`super::Host::uav_buffer`]: the card's memory.
+-    #[allow(dead_code)]
+-    Card = 2,
+-}
+-
+-struct Kept {
+-    buffer: ID3D12Resource,
+-    data: usize,
+-    class: u64,
+-    /// When ours was found the only reference (0: held).
+-    unheld_since: u64,
+-}
+-
+-// SAFETY: D3D12 resources are free-threaded; `data` is a mapping's address.
+-unsafe impl Send for Kept {}
+-
+-struct Pool {
+-    kept: Vec<Kept>,
+-    bytes: u64,
+-}
+-
+-static POOLS: [Mutex<Pool>; 3] = [const { Mutex::new(Pool { kept: Vec::new(), bytes: 0 }) }; 3];
+-/// Taken again, made (and kept), made and not kept, let go; per kind.
+-static COUNTS: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
+-
+-/// The size a buffer of `size` bytes is made with, or `None`: not recycled.
+-pub(crate) fn class(size: u64) -> Option<u64> {
+-    (size <= LARGEST).then(|| size.max(1 << 16).next_power_of_two())
+-}
+-
+-/// A buffer of `class` bytes no one else holds, rested; with its mapping.
+-pub(crate) fn take(kind: Kind, class: u64) -> Option<(ID3D12Resource, *mut u8)> {
+-    let now = super::now_ms();
+-    let mut pool = POOLS[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+-    let mut found = None;
+-    let mut gone = 0;
+-    let mut i = 0;
+-    while i < pool.kept.len() {
+-        let k = &mut pool.kept[i];
+-        if super::references(&k.buffer) > 1 {
+-            k.unheld_since = 0;
+-            i += 1;
+-            continue;
+-        }
+-        if k.unheld_since == 0 {
+-            k.unheld_since = now;
+-        } else if now - k.unheld_since >= IDLE_MS {
+-            let k = pool.kept.swap_remove(i);
+-            gone += k.class;
+-            COUNTS[kind as usize][3].fetch_add(1, Relaxed);
+-            continue;
+-        } else if found.is_none() && k.class == class && now - k.unheld_since >= REST_MS {
+-            k.unheld_since = 0;
+-            found = Some((k.buffer.clone(), k.data as *mut u8));
+-        }
+-        i += 1;
+-    }
+-    pool.bytes -= gone;
+-    drop(pool);
+-    if found.is_some() {
+-        let n = COUNTS[kind as usize][0].fetch_add(1, Relaxed) + 1;
+-        if n.is_power_of_two() && n >= 64 {
+-            say(kind);
+-        }
+-    }
+-    found
+-}
+-
+-/// A buffer just made of `class` bytes: kept, if there is room.
+-pub(crate) fn keep(kind: Kind, class: u64, buffer: &ID3D12Resource, data: *mut u8) {
+-    let mut pool = POOLS[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+-    if pool.bytes + class > MOST {
+-        COUNTS[kind as usize][2].fetch_add(1, Relaxed);
+-        return;
+-    }
+-    pool.bytes += class;
+-    pool.kept.push(Kept { buffer: buffer.clone(), data: data as usize, class, unheld_since: 0 });
+-    COUNTS[kind as usize][1].fetch_add(1, Relaxed);
+-}
+-
+-fn say(kind: Kind) {
+-    let c = &COUNTS[kind as usize];
+-    let pool = POOLS[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+-    tracing::info!(
+-        kind = ["shared", "upload", "card"][kind as usize],
+-        again = c[0].load(Relaxed),
+-        made = c[1].load(Relaxed),
+-        not_kept = c[2].load(Relaxed),
+-        let_go = c[3].load(Relaxed),
+-        kept = pool.kept.len(),
+-        kept_mb = pool.bytes >> 20,
+-        "a list's buffers taken again instead of made (VICTORY_BUFFER_POOL=1)"
+-    );
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::class;
++const SMALL_MOST: u64 = 256 << 20;
++const MAX_ENTRIES: usize = 512;
++const SMALL_ENTRIES: usize = 128;
++
++fn limits(small: bool) -> (u64, usize) {
++    if small { (SMALL_MOST, SMALL_ENTRIES) } else { (MOST, MAX_ENTRIES) }
++}
++
++fn admits(bytes: u64, count: usize, incoming: u64, small: bool, pressure: bool) -> bool {
++    let (cap, entries) = limits(small);
++    !pressure && count < entries && incoming <= cap.saturating_sub(bytes)
++}
++/// Unheld this long: let go.
++const IDLE_MS: u64 = 30_000;
++
++#[derive(Clone, Copy)]
++pub(crate) enum Kind {
++    /// [`super::Host::shared_buffer`]: system memory, CPU mapped.
++    Shared = 0,
++    /// [`super::Host::upload_buffer`].
++    Upload = 1,
++    /// [`super::Host::uav_buffer`]: the card's memory.
++    #[allow(dead_code)]
++    Card = 2,
++}
++
++struct Kept {
++    buffer: ID3D12Resource,
++    data: usize,
++    class: u64,
++    /// When ours was found the only reference (0: held).
++    unheld_since: u64,
++}
++
++// SAFETY: D3D12 resources are free-threaded; `data` is a mapping's address.
++unsafe impl Send for Kept {}
++
++struct Pool {
++    kept: Vec<Kept>,
++    bytes: u64,
++}
++
++static POOLS: [Mutex<Pool>; 3] = [const { Mutex::new(Pool { kept: Vec::new(), bytes: 0 }) }; 3];
++/// Taken again, made (and kept), made and not kept, let go; per kind.
++static COUNTS: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
++
++/// The size a buffer of `size` bytes is made with, or `None`: not recycled.
++pub(crate) fn class(size: u64) -> Option<u64> {
++    (size <= LARGEST).then(|| size.max(1 << 16).next_power_of_two())
++}
++
++/// A buffer of `class` bytes no one else holds, rested; with its mapping.
++pub(crate) fn take(kind: Kind, class: u64) -> Option<(ID3D12Resource, *mut u8)> {
++    let now = super::now_ms();
++    let mut pool = POOLS[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
++    let mut found = None;
++    // Check only matching classes here. The once-per-second sweep observes
++    // the remaining resources, so the allocation hot path does not issue a
++    // COM reference query for every retained buffer on every upload.
++    for k in pool.kept.iter_mut().filter(|k| k.class == class) {
++        if super::references(&k.buffer) > 1 {
++            k.unheld_since = 0;
++            continue;
++        }
++        if k.unheld_since == 0 {
++            k.unheld_since = now.max(1);
++        } else if now.saturating_sub(k.unheld_since) >= REST_MS {
++            k.unheld_since = 0;
++            found = Some((k.buffer.clone(), k.data as *mut u8));
++            break;
++        }
++    }
++    drop(pool);
++    if found.is_some() {
++        let n = COUNTS[kind as usize][0].fetch_add(1, Relaxed) + 1;
++        if n.is_power_of_two() && n >= 64 {
++            say(kind);
++        }
++    }
++    found
++}
++
++/// A buffer just made of `class` bytes: kept, if there is room.
++pub(crate) fn keep(kind: Kind, class: u64, buffer: &ID3D12Resource, data: *mut u8) {
++    let mut pool = POOLS[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
++    if !admits(pool.bytes, pool.kept.len(), class, crate::residency::small_host_ram(), crate::residency::pressured()) {
++        COUNTS[kind as usize][2].fetch_add(1, Relaxed);
++        return;
++    }
++    pool.bytes += class;
++    pool.kept.push(Kept { buffer: buffer.clone(), data: data as usize, class, unheld_since: 0 });
++    COUNTS[kind as usize][1].fetch_add(1, Relaxed);
++}
++
++/// Retire idle buffers from the existing periodic host sweep. A held buffer
++/// is never reused or retired here, and COM destruction occurs outside the
++/// pool mutex. Pressure uses the existing residency monitor, not a new poll.
++pub(super) fn sweep(pressured: bool) {
++    if !on() {
++        return;
++    }
++    let now = super::now_ms();
++    for (kind, lock) in POOLS.iter().enumerate() {
++        let mut released = Vec::new();
++        {
++            let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
++            let mut i = 0;
++            while i < pool.kept.len() {
++                let k = &mut pool.kept[i];
++                if super::references(&k.buffer) > 1 {
++                    k.unheld_since = 0;
++                    i += 1;
++                    continue;
++                }
++                if k.unheld_since == 0 {
++                    k.unheld_since = now.max(1);
++                }
++                if pressured || now.saturating_sub(k.unheld_since) >= IDLE_MS {
++                    let k = pool.kept.swap_remove(i);
++                    pool.bytes -= k.class;
++                    released.push(k);
++                } else {
++                    i += 1;
++                }
++            }
++        }
++        COUNTS[kind][3].fetch_add(released.len() as u64, Relaxed);
++        drop(released);
++    }
++}
++
++fn say(kind: Kind) {
++    let c = &COUNTS[kind as usize];
++    let pool = POOLS[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
++    tracing::info!(
++        kind = ["shared", "upload", "card"][kind as usize],
++        again = c[0].load(Relaxed),
++        made = c[1].load(Relaxed),
++        not_kept = c[2].load(Relaxed),
++        let_go = c[3].load(Relaxed),
++        kept = pool.kept.len(),
++        kept_mb = pool.bytes >> 20,
++        "a list's buffers taken again instead of made (VICTORY_BUFFER_POOL=1)"
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn recycler_admission_is_bounded_and_stops_under_pressure() {
++        assert!(admits(SMALL_MOST - 1, SMALL_ENTRIES - 1, 1, true, false));
++        assert!(!admits(SMALL_MOST - 1, SMALL_ENTRIES - 1, 2, true, false));
++        assert!(!admits(0, SMALL_ENTRIES, 1, true, false));
++        assert!(admits(SMALL_MOST, SMALL_ENTRIES, 1, false, false));
++        assert!(!admits(0, 0, 1, false, true));
++    }
+ 
+     #[test]
+     fn sizes_go_to_powers_of_two_from_64_kib() {
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -930,8 +930,9 @@
+     crate::residency::refresh();
+     // (Every sweep: the send memory in use lately, which its trim keeps.)
+     send::tick();
+-    let pressured = crate::residency::pressured();
+-    if pressured {
++    let pressured = crate::residency::pressured();
++    recycle::sweep(pressured);
++    if pressured {
+         if idle_reclaim() {
+             crate::list::trim_idle(now);
+         }
