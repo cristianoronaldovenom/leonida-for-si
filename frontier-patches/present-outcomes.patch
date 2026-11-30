@@ -1,0 +1,108 @@
+diff --git a/crates/victory-gpu/src/host/frame_log.rs b/crates/victory-gpu/src/host/frame_log.rs
+--- a/crates/victory-gpu/src/host/frame_log.rs
++++ b/crates/victory-gpu/src/host/frame_log.rs
+@@ -24,7 +24,7 @@
+ 
+     fn create(path: &Path, now: Instant, drawn: u64) -> io::Result<Self> {
+         let mut file = BufWriter::new(File::create_new(path)?);
+-        writeln!(file, "frame,elapsed_ms,frame_ms,draws")?;
++        writeln!(file, "frame,elapsed_ms,frame_ms,draws,outcome")?;
+         Ok(Self {
+             file,
+             start: now,
+@@ -34,16 +34,22 @@
+         })
+     }
+ 
+-    pub(super) fn present(&mut self, now: Instant, drawn: u64) -> io::Result<()> {
++    pub(super) fn present(&mut self, now: Instant, drawn: u64, result: Option<i32>) -> io::Result<()> {
+         self.frame += 1;
+         let elapsed = now.duration_since(self.start).as_secs_f64() * 1000.0;
+         let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
+-        writeln!(
+-            self.file,
+-            "{},{elapsed:.3},{ms:.3},{}",
+-            self.frame,
+-            drawn.saturating_sub(self.drawn)
+-        )?;
++        let outcome = match result {
++            None => "deferred",
++            Some(0) => "accepted",
++            Some(hr) if hr < 0 => "failed",
++            Some(_) => "status",
++        };
++        writeln!(
++            self.file,
++            "{},{elapsed:.3},{ms:.3},{},{outcome}",
++            self.frame,
++            drawn.saturating_sub(self.drawn)
++        )?;
+         if self.frame.is_multiple_of(16) {
+             self.file.flush()?;
+         }
+@@ -64,14 +70,16 @@
+         let path = dir.path().join("frames.csv");
+         let start = Instant::now();
+         let mut log = FrameLog::create(&path, start, 10).unwrap();
+-        log.present(start + Duration::from_millis(12), 14).unwrap();
+-        log.present(start + Duration::from_millis(27), 19).unwrap();
++        log.present(start + Duration::from_millis(12), 14, Some(0)).unwrap();
++        log.present(start + Duration::from_millis(27), 19, Some(-1)).unwrap();
++        log.present(start + Duration::from_millis(40), 21, None).unwrap();
++        log.present(start + Duration::from_millis(55), 23, Some(1)).unwrap();
+         drop(log);
+         assert!(FrameLog::create(&path, start, 10).is_err());
+         let csv = std::fs::read_to_string(&path).unwrap();
+         assert_eq!(
+             csv,
+-            "frame,elapsed_ms,frame_ms,draws\n1,12.000,12.000,4\n2,27.000,15.000,5\n"
++            "frame,elapsed_ms,frame_ms,draws,outcome\n1,12.000,12.000,4,accepted\n2,27.000,15.000,5,failed\n3,40.000,13.000,2,deferred\n4,55.000,15.000,2,status\n"
+         );
+     }
+ }
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -16061,7 +16061,7 @@
+     }
+ 
+     /// Counts a presented frame.
+-    fn frame(&mut self, hwnd: HWND, first: i32, retry: Option<i32>) {
++    fn frame(&mut self, hwnd: HWND, first: i32, retry: Option<i32>, deferred: bool) {
+         crate::pipeline::presented();
+         #[cfg(feature = "diagnostics")]
+         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
+@@ -16096,7 +16096,7 @@
+         }
+         let now = std::time::Instant::now();
+         if let Some(log) = &mut self.frame_log
+-            && let Err(error) = log.present(now, crate::draw::drawn())
++            && let Err(error) = log.present(now, crate::draw::drawn(), (!deferred).then_some(retry.unwrap_or(first)))
+         {
+             tracing::warn!(%error, "stopped writing frame CSV");
+             self.frame_log = None;
+@@ -17192,11 +17192,12 @@
+                 video,
+             );
+             let called = crate::streamline::present_called(&presenting);
+-            let shown = if let Some(own) = p.own.as_mut() {
++            let deferred_present = p.own.is_some() || present_aside::on();
++            let shown = if let Some(own) = p.own.as_mut() {
+                 own.hand(&self.queue, &p.swap_chain, &back, p.presents_tearing, frame);
+                 windows::core::HRESULT(0)
+-            } else if present_aside::on() {
+-                present_aside::hand(p.swap_chain.clone(), p.presents_tearing, frame);
++            } else if deferred_present {
++                present_aside::hand(p.swap_chain.clone(), p.presents_tearing, frame);
+                 windows::core::HRESULT(0)
+             } else {
+                 p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })
+@@ -17219,7 +17220,7 @@
+             p.panel.frame(p.meter.line_due());
+             p.advisor.frame();
+             p.menu.frame();
+-            p.meter.frame(p.hwnd, shown.0, retry);
++            p.meter.frame(p.hwnd, shown.0, retry, deferred_present);
+             showing.end();
+             #[cfg(feature = "diagnostics")]
+             let black = probe.is_some_and(|b| crate::capture::black(&b));

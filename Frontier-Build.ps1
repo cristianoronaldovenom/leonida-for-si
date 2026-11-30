@@ -88,6 +88,12 @@ try {
     $memoryPatchHash = (Get-FileHash -LiteralPath $normalizedMemory -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedMemory)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedMemory)
+    $measurementPatch = Join-Path $root 'frontier-patches/present-outcomes.patch'
+    $normalizedMeasurement = Join-Path $patchDirectory 'present-outcomes.patch'
+    [IO.File]::WriteAllText($normalizedMeasurement, [IO.File]::ReadAllText($measurementPatch).Replace($crlf, $lf), $utf8)
+    $measurementPatchHash = (Get-FileHash -LiteralPath $normalizedMeasurement -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedMeasurement)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedMeasurement)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -115,6 +121,7 @@ try {
         upstreamLintPatchSha256 = $lintPatchHash
         renderQueuePatchSha256 = $renderPatchHash
         recyclerPressurePatchSha256 = $memoryPatchHash
+        presentOutcomesPatchSha256 = $measurementPatchHash
         toolchain = $toolchain
         binarySha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
         workspaceValidationPassed = [bool]$Validate

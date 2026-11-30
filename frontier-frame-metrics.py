@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize actual base-present frame intervals from VIctory frame CSV."""
+"""Summarize present attempts and confirmed synchronous DXGI acceptance, not display FPS."""
 import argparse
 import csv
 import json
@@ -13,6 +13,7 @@ def summarize(rows, warmup=10.0, minimum=120, min_draws=500):
     frames = []
     previous_frame, previous_time = None, None
     discarded = 0
+    outcomes = dict.fromkeys(("accepted", "failed", "status", "deferred", "unknown"), 0)
     for row in rows:
         frame, elapsed, ms, draws = (int(row['frame']), float(row['elapsed_ms']),
                                       float(row['frame_ms']), int(row['draws']))
@@ -25,14 +26,23 @@ def summarize(rows, warmup=10.0, minimum=120, min_draws=500):
         if elapsed < warmup * 1000 or draws < min_draws:
             discarded += 1
             continue
+        outcome = row.get("outcome", "unknown")
+        if outcome not in outcomes:
+            raise ValueError("Unknown present outcome")
+        outcomes[outcome] += 1
         frames.append(ms)
     if len(frames) < minimum:
         raise ValueError(f'Only {len(frames)} qualifying frames; need {minimum}')
     ordered = sorted(frames)
     slow = ordered[-max(1, math.ceil(len(ordered) * 0.01)):]
-    return {'base_present_samples': len(frames), 'excluded_samples': discarded,
-            'average_base_fps': 1000 / statistics.mean(frames),
-            'one_percent_low_fps': 1000 / statistics.mean(slow),
+    qualified = not (outcomes["deferred"] or outcomes["unknown"])
+    elapsed_seconds = sum(frames) / 1000
+    return {'present_attempt_samples': len(frames), 'excluded_samples': discarded,
+            'present_outcomes': outcomes,
+            'average_attempt_fps': 1000 / statistics.mean(frames),
+            'attempt_one_percent_low_fps': 1000 / statistics.mean(slow),
+            'confirmed_sync_acceptance_fps': outcomes["accepted"] / elapsed_seconds if qualified else None,
+            'physical_display_fps': None,
             'median_frame_ms': statistics.median(frames),
             'p95_frame_ms': percentile(ordered, .95),
             'p99_frame_ms': percentile(ordered, .99),
@@ -44,11 +54,20 @@ def summarize(rows, warmup=10.0, minimum=120, min_draws=500):
 def self_test():
     rows = [{'frame': str(i+1), 'elapsed_ms': str((i+1)*10), 'frame_ms': '10', 'draws': '1000'} for i in range(200)]
     report = summarize(rows, 0)
-    assert report['average_base_fps'] == 100 and report['one_percent_low_fps'] == 100
+    assert report['average_attempt_fps'] == 100 and report['attempt_one_percent_low_fps'] == 100
+    assert report['confirmed_sync_acceptance_fps'] is None
+    for row in rows:
+        row['outcome'] = 'accepted'
+    assert summarize(rows, 0)['confirmed_sync_acceptance_fps'] == 100
+    rows[0]['outcome'] = 'failed'
+    assert summarize(rows, 0)['confirmed_sync_acceptance_fps'] == 99.5
+    rows[0]['outcome'] = 'deferred'
+    assert summarize(rows, 0)['confirmed_sync_acceptance_fps'] is None
+    rows[0]['outcome'] = 'accepted'
     assert report['p99_frame_ms'] == 10 and report['generated_display_fps'] is None
     rows[-1]['frame_ms'] = '100'
     rows[-1]['elapsed_ms'] = str(1990+100)
-    assert summarize(rows, 0)['one_percent_low_fps'] < 20
+    assert summarize(rows, 0)['attempt_one_percent_low_fps'] < 20
     try:
         summarize(rows[:2], 0)
     except ValueError:
