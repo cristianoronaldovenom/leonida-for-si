@@ -57,3 +57,5 @@ The optional buffer recycler now searches only matching-size entries on the hot 
 ## Present measurement integrity
 
 The new CSV adds an outcome field: accepted (synchronous S_OK), failed (negative HRESULT), status (other successful status), or deferred (worker acceptance is not observable at this call site). The Python metrics now identify attempt cadence separately from confirmed synchronous acceptance; old CSVs and captures containing deferred attempts intentionally return null acceptance FPS. Neither metric is physical-display FPS or generated frame rate. The Rust test covers all four outcomes and the Python self-test covers failed/deferred/legacy samples. This changes optional instrumentation only; no frame-generation speedup is claimed.
+
+The optional COPY queue also now falls back to the original DIRECT upload path under host residency pressure, rejects newly retired slots while pressure persists, and releases the completed free list at the existing host sweep. In-flight slots remain owned by their DIRECT fences. A synthetic gate test covers pressure and normal behavior; physical GPU testing is still required.

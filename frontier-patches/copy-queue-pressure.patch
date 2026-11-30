@@ -1,0 +1,91 @@
+diff --git a/crates/victory-gpu/src/host/upq.rs b/crates/victory-gpu/src/host/upq.rs
+--- a/crates/victory-gpu/src/host/upq.rs
++++ b/crates/victory-gpu/src/host/upq.rs
+@@ -29,9 +29,15 @@
+ }
+ 
+ /// Whether an upload of `total` bytes belongs on the copy queue at this gate.
+-pub(super) fn wants(total: u64) -> bool {
+-    gate(threshold(), total)
+-}
++pub(super) fn wants(total: u64) -> bool {
++    // A second staging allocation is optional. The original DIRECT path
++    // stays available while the host is under memory pressure.
++    gate_with_pressure(threshold(), total, crate::residency::pressured())
++}
++
++fn gate_with_pressure(threshold: Option<u64>, total: u64, pressured: bool) -> bool {
++    !pressured && gate(threshold, total)
++}
+ 
+ fn gate(threshold: Option<u64>, total: u64) -> bool {
+     match threshold {
+@@ -201,7 +207,8 @@
+     }
+     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+     if let Some(Some(q)) = guard.as_mut()
+-        && can_retain(q.free_bytes, q.free.len(), bytes)
++        && !crate::residency::pressured()
++        && can_retain(q.free_bytes, q.free.len(), bytes)
+     {
+         q.free_bytes += bytes;
+         q.free.push(slot);
+@@ -212,7 +219,25 @@
+     drop(slot);
+ }
+ 
+-pub(super) fn fallback() {
++/// Release only completed slots; submitted resources are owned by their
++/// DIRECT flights until retirement. No COM release under QUEUE.
++pub(super) fn trim_pressure() {
++    if !crate::residency::pressured() || !on() {
++        return;
++    }
++    let retired = {
++        let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(Some(q)) = guard.as_mut() {
++            q.free_bytes = 0;
++            std::mem::take(&mut q.free)
++        } else {
++            Vec::new()
++        }
++    };
++    drop(retired);
++}
++
++pub(super) fn fallback() {
+     STATS[2].fetch_add(1, Ordering::Relaxed);
+ }
+ 
+@@ -256,7 +281,15 @@
+     }
+ 
+     #[test]
+-    fn the_gate_sends_only_what_clears_it() {
++    fn pressure_keeps_optional_uploads_on_the_original_path() {
++        assert!(gate_with_pressure(Some(0), 8 << 20, false));
++        assert!(!gate_with_pressure(Some(0), 8 << 20, true));
++        assert!(!gate_with_pressure(None, 8 << 20, false));
++        assert!(!gate_with_pressure(Some(0), 0, false));
++    }
++
++    #[test]
++    fn the_gate_sends_only_what_clears_it() {
+         // Unset and 0 keep every upload on the original path.
+         assert!(!gate(None, 4096));
+         // 1 means every non-empty upload, which is what the first version did.
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -932,8 +932,9 @@
+     send::tick();
+     let pressured = crate::residency::pressured();
+     recycle::sweep(pressured);
+-    if pressured {
+-        if idle_reclaim() {
++    if pressured {
++        upq::trim_pressure();
++        if idle_reclaim() {
+             crate::list::trim_idle(now);
+         }
+         trim_spare_uploads();

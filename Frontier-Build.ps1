@@ -94,6 +94,12 @@ try {
     $measurementPatchHash = (Get-FileHash -LiteralPath $normalizedMeasurement -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedMeasurement)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedMeasurement)
+    $copyPressurePatch = Join-Path $root 'frontier-patches/copy-queue-pressure.patch'
+    $normalizedCopyPressure = Join-Path $patchDirectory 'copy-queue-pressure.patch'
+    [IO.File]::WriteAllText($normalizedCopyPressure, [IO.File]::ReadAllText($copyPressurePatch).Replace($crlf, $lf), $utf8)
+    $copyPressureHash = (Get-FileHash -LiteralPath $normalizedCopyPressure -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedCopyPressure)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedCopyPressure)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -122,6 +128,7 @@ try {
         renderQueuePatchSha256 = $renderPatchHash
         recyclerPressurePatchSha256 = $memoryPatchHash
         presentOutcomesPatchSha256 = $measurementPatchHash
+        copyQueuePressurePatchSha256 = $copyPressureHash
         toolchain = $toolchain
         binarySha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
         workspaceValidationPassed = [bool]$Validate
