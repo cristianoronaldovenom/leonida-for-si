@@ -1,0 +1,1428 @@
+diff --git a/README.md b/README.md
+index f2a1decc..2bd9aa58 100644
+--- a/README.md
++++ b/README.md
+@@ -481,8 +481,18 @@ MOUSE SENSITIVITY and INVERT MOUSE Y are in the same tab. From trustno1-coder/VI
+ (06afe63, e68f48a). The same switches can be set as `LEONIDA_KBM_GTA=1`,
+ `LEONIDA_MOUSE_CAPTURE=1`, `LEONIDA_MOUSE_SENS` and `LEONIDA_MOUSE_INVERT_Y=1`.
+ 
++The game's window is framed and centred, the title's 3840x2160 picture shrunk to the screen.
++`Alt+Enter` switches between that and a borderless window over the whole screen, and back; the second
++press remembers the covering mode for the next one. `LEONIDA_ALT_ENTER=0` takes the key away. WINDOW
++in `F1` does the same while the game runs, and the launcher's RESOLUTION (or `LEONIDA_RESOLUTION`, a
++size, `desktop` or `native`) picks how large the picture is shown: the game still draws at the
++console's size and the picture is scaled to the output, so a smaller output costs sharpness, not draw
++calls. `LEONIDA_WINDOW_MAX=WIDTHxHEIGHT` caps the framed window. `LEONIDA_FULLSCREEN=1` and
++`LEONIDA_FULLSCREEN_RES` stay as the older form of the two settings. Details:
++`docs/notes/2026-11-29-window-modes.md`.
++
+ `F1` opens the settings menu while the game runs. It shows only what applies at once: Display (fps
+-on screen, the performance panel, a frame-rate cap), Frame generation (its amount), Picture (the
++on screen, the performance panel, the window mode, a frame-rate cap), Frame generation (its amount), Picture (the
+ DLSS model and sharpness, while DLSS runs) and Controls (the GTA V keys, mouse speed, invert Y,
+ mouse capture). Turning DLSS on and its mode need a restart and are in the launcher.
+ `Q` / `E` change tab, the arrows or `W` / `S` move, the arrows or `A` / `D` change a value, `Enter` or a click moves
+diff --git a/TODO.md b/TODO.md
+index 01c8be86..71afecd2 100644
+--- a/TODO.md
++++ b/TODO.md
+@@ -78,7 +78,7 @@ console does (no hitch when something is seen for the first time, no late or blu
+ | ID | Task | Where | Needs |
+ |----|------|-------|-------|
+ | U-1 | One step from download to playing: build, warm the cache (P-7) and run, with no terminal knowledge needed. | `run-gta6.ps1` | - |
+-| U-2 | Fullscreen and borderless window, and a choice of output resolution. | `leonida-gpu` | GPU |
++| U-2 | Fullscreen and borderless window, and a choice of output resolution. Done: `LEONIDA_WINDOW_MODE` (live, also in `F1`) and `Alt+Enter`, `LEONIDA_RESOLUTION`, `LEONIDA_WINDOW_MAX`, exclusive fullscreen with a borderless fallback, the picture scaled into the output; the game's size stays the render size. Unmeasured: frame times and DPI on a second screen at each mode. | `leonida-gpu` (`window`, `host`), `leonida-hle` (`lifecycle`) | game, GPU |
+ | U-8 | No hitch when a shader is seen for the first time. Shaders translate on first use, so a new area or effect can stall a frame even with a warm cache. Count the long frames in a run with a cold cache and a warm one, and find which shaders still translate during play. Not measured yet. | `leonida-shader`, `leonida-gpu` | game, GPU |
+ | U-9 | Textures load in like on the retail console: no black, blurry or late textures while the camera moves. Compare shots of the same scene a few seconds apart and write down what pops in. Not measured yet; R-8 and P-4 touch the same streaming path. | `leonida-hle` (`xmem`), `leonida-gpu` | game, GPU |
+ | U-11 | An in-game settings menu on F1, so players change graphics and play settings while they play instead of editing files. Our own menu, not another fork's: the one on the `pr/nvidia-base` branch of #128 is built on VIctory-NVIDIA's crates, so it has to be moved onto this tree's present path, not cherry-picked. Closed, it draws nothing and costs one check a frame: show that with `scripts/measure-run.ps1` before and after. No network. Rules: the Upstream section of [CLAUDE.md](CLAUDE.md). | `leonida-gpu`, `leonida-hle` (input), `leonida-core` | game, GPU |
+diff --git a/crates/leonida-core/src/graphics.rs b/crates/leonida-core/src/graphics.rs
+index aaf2ff22..ca72cf54 100644
+--- a/crates/leonida-core/src/graphics.rs
++++ b/crates/leonida-core/src/graphics.rs
+@@ -53,6 +53,10 @@ pub struct GraphicsSettings {
+     pub card_windows_mb: Option<u64>,
+     pub texture_room_percent: Option<u8>,
+     pub texture_stage_mb: Option<u64>,
++    /// `0` windowed, `1` borderless, `2` fullscreen (or the words).
++    pub window_mode: Option<String>,
++    /// `native`, `desktop` or `WIDTHxHEIGHT` (the GPU layer clamps).
++    pub resolution: Option<String>,
+ }
+ 
+ impl GraphicsSettings {
+@@ -74,6 +78,25 @@ impl GraphicsSettings {
+             self.texture_stage_mb.is_none_or(|n| (64..=4096).contains(&n)),
+             "[graphics].texture_stage_mb must be between 64 and 4096"
+         );
++        if let Some(mode) = &self.window_mode {
++            let mode = mode.trim().to_ascii_lowercase();
++            ensure!(
++                ["0", "1", "2", "windowed", "borderless", "fullscreen"].contains(&mode.as_str()),
++                "[graphics].window_mode must be 0 (windowed), 1 (borderless) or 2 (fullscreen)"
++            );
++        }
++        if let Some(resolution) = &self.resolution {
++            let resolution = resolution.trim().to_ascii_lowercase();
++            let size = resolution.split_once('x').is_some_and(|(width, height)| {
++                [width, height]
++                    .iter()
++                    .all(|n| !n.trim().is_empty() && n.trim().parse::<u32>().is_ok())
++            });
++            ensure!(
++                size || ["native", "desktop"].contains(&resolution.as_str()),
++                "[graphics].resolution must be native, desktop or WIDTHxHEIGHT"
++            );
++        }
+         if let Some(names) = &self.profiles {
+             ensure!(
+                 names.iter().all(|name| !name.trim().is_empty()),
+@@ -113,6 +136,14 @@ impl GraphicsSettings {
+                 values.insert(format!("LEONIDA_{name}"), value.to_string());
+             }
+         }
++        for (name, value) in [
++            ("WINDOW_MODE", &self.window_mode),
++            ("RESOLUTION", &self.resolution),
++        ] {
++            if let Some(value) = value {
++                values.insert(format!("LEONIDA_{name}"), value.trim().to_owned());
++            }
++        }
+         values
+     }
+ }
+@@ -1239,6 +1270,11 @@ mod tests {
+             "texture_room_percent = 49",
+             "texture_room_percent = 98",
+             "profiles = ['']",
++            "window_mode = \"3\"",
++            "window_mode = \"full\"",
++            "resolution = \"1920\"",
++            "resolution = \"1920x\"",
++            "resolution = \"big\"",
+         ] {
+             let settings: GraphicsSettings = toml::from_str(text).unwrap();
+             assert!(settings.validate().is_err(), "{text}");
+@@ -1257,6 +1293,8 @@ mod tests {
+             "card_windows_mb = 17592186044415",
+             "texture_room_percent = 50",
+             "texture_room_percent = 97",
++            "window_mode = \"borderless\"",
++            "resolution = \"desktop\"",
+         ] {
+             toml::from_str::<GraphicsSettings>(text)
+                 .unwrap()
+@@ -1271,7 +1309,8 @@ mod tests {
+             "profiles = []\nasync_submit = false\nqueue2 = 3\nindirect_window = true\n\
+              copy_plain = false\njoin_parts = true\nback_own_view = false\n\
+              indirect_gather = true\ncard_rehash_runs = false\nwindow_upload = true\n\
+-             card_windows_mb = 4096\ntexture_room_percent = 97\n",
++             card_windows_mb = 4096\ntexture_room_percent = 97\n\
++             window_mode = \"1\"\nresolution = \"1920x1080\"\n",
+         )
+         .unwrap();
+         let plan = resolve(&settings, None, &env(&[]), None).unwrap();
+@@ -1289,6 +1328,8 @@ mod tests {
+                 ("LEONIDA_WINDOW_UPLOAD", "1"),
+                 ("LEONIDA_CARD_WINDOWS_MB", "4096"),
+                 ("LEONIDA_TEXTURE_ROOM_PERCENT", "97"),
++                ("LEONIDA_WINDOW_MODE", "1"),
++                ("LEONIDA_RESOLUTION", "1920x1080"),
+             ])
+         );
+         assert!(plan.sources.values().all(|source| source == "config"));
+diff --git a/crates/leonida-core/src/switches.rs b/crates/leonida-core/src/switches.rs
+index 55edfa1a..2d4b1833 100644
+--- a/crates/leonida-core/src/switches.rs
++++ b/crates/leonida-core/src/switches.rs
+@@ -112,6 +112,16 @@ const LIST: &[Switch] = &[
+         default: "0",
+         live: true,
+     },
++    Switch {
++        name: "LEONIDA_WINDOW_MODE",
++        label: "WINDOW",
++        help: "How the game fills the screen: a framed window, the whole screen without a frame, \
++               or the screen switched to it. Alt+Enter flips it.",
++        group: Group::Display,
++        values: &[c("0", "WINDOWED"), c("1", "BORDERLESS"), c("2", "FULLSCREEN")],
++        default: "0",
++        live: true,
++    },
+     Switch {
+         name: "LEONIDA_FRAME_INTERVAL_US",
+         label: "FRAME-RATE CAP",
+@@ -376,13 +386,25 @@ const LIST: &[Switch] = &[
+     },
+     Switch {
+         name: "LEONIDA_FULLSCREEN",
+-        label: "FULLSCREEN",
+-        help: "The game's window covers the whole screen, without a border.",
++        label: "FULLSCREEN (OLD)",
++        help: "The older on/off form of WINDOW: =1 starts in the whole screen without a frame. \
++               WINDOW is the menu's.",
+         group: Group::Display,
+         values: OFF_ON,
+         default: "0",
+         live: false,
+     },
++    Switch {
++        name: "LEONIDA_RESOLUTION",
++        label: "RESOLUTION",
++        help: "The size the picture fills the screen at: native, the desktop's, or WIDTHxHEIGHT. \
++               The game still draws at the console's size.",
++        group: Group::Display,
++        values: &[c("native", "NATIVE"), c("desktop", "DESKTOP"), c("1920x1080", "1920x1080"),
++                  c("2560x1440", "2560x1440"), c("3840x2160", "3840x2160")],
++        default: "native",
++        live: false,
++    },
+     Switch {
+         name: "LEONIDA_IME_ENGLISH",
+         label: "ENGLISH KEYBOARD",
+@@ -695,6 +717,7 @@ mod tests {
+             [
+                 "LEONIDA_FPS_COUNTER",
+                 "LEONIDA_PANEL",
++                "LEONIDA_WINDOW_MODE",
+                 "LEONIDA_FRAME_INTERVAL_US",
+                 "LEONIDA_FRAMEGEN_X",
+                 "LEONIDA_DLSS_PRESET",
+diff --git a/crates/leonida-gpu/src/host.rs b/crates/leonida-gpu/src/host.rs
+index 4bbcb79c..3ff3012c 100644
+--- a/crates/leonida-gpu/src/host.rs
++++ b/crates/leonida-gpu/src/host.rs
+@@ -19,6 +19,8 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
+ use windows::Win32::UI::WindowsAndMessaging::*;
+ use windows::core::{Interface, PCWSTR, w};
+ 
++use crate::window::WindowSync;
++
+ /// Resource states without the console's own bits (compression hints from
+ /// bit 25 up), which the host rejects.
+ pub(crate) fn pc_state(state: u32) -> u32 {
+@@ -9492,6 +9494,40 @@ struct Presenter {
+     presents_tearing: bool,
+     /// A refused present was logged.
+     present_refused: bool,
++    /// The window's mode and output the window and the swap chain were last
++    /// brought to; a change is applied at the next present ([`Presenter::sync_window`]).
++    window: crate::window::Spec,
++}
++
++impl Presenter {
++    /// Brings the window to the mode and output now wanted, on the thread
++    /// that presents (DirectX wants that thread for the display): a new mode
++    /// is applied first (the swap chain takes or gives back the display),
++    /// then the window is moved for a new output. A swap chain not yet made
++    /// for the output size is resized by [`Host::present_planes`] afterwards.
++    fn sync_window(&mut self, render: (u32, u32)) {
++        let wanted = crate::window::spec();
++        if wanted.mode != self.window.mode {
++            settle_now(WHY_SYNC);
++            crate::streamline::resizing();
++            crate::streamline::fsr::resizing();
++            crate::window::apply(self.hwnd, render, wanted.mode);
++            let covering = wanted.mode.covers();
++            if self.window.mode.covers() || covering {
++                if let Err(error) = self.swap_chain.set_exclusive(covering) {
++                    if covering {
++                        crate::window::exclusive_refused(self.hwnd, &error);
++                    }
++                    tracing::warn!(code = %error, "the display was not switched");
++                    let fallback = crate::window::spec();
++                    crate::window::apply(self.hwnd, render, fallback.mode);
++                }
++            }
++        } else if wanted.output != self.window.output {
++            crate::window::apply(self.hwnd, render, wanted.mode);
++        }
++        self.window = crate::window::spec();
++    }
+ }
+ 
+ /// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
+@@ -10075,16 +10111,30 @@ impl Host {
+         state: u32,
+         overlay: Option<(&ID3D12Resource, u32)>,
+         frame: u64,
++    ) -> Option<bool> {
++        self.present_planes_maybe_scaled(texture, state, overlay, frame, true)
++    }
++
++    /// [`Host::present_planes`]; with `may_scale` off the picture is copied
++    /// into the back buffer as it is, for when the composer could not be made.
++    fn present_planes_maybe_scaled(
++        &self,
++        texture: &ID3D12Resource,
++        state: u32,
++        overlay: Option<(&ID3D12Resource, u32)>,
++        frame: u64,
++        may_scale: bool,
+     ) -> Option<bool> {
+         // SAFETY: a live resource.
+         let desc = unsafe { texture.GetDesc() };
++        let base_view = crate::compose::view(&desc);
+         let planes = overlay.and_then(|(over, over_state)| {
+             // SAFETY: a live overlay resource.
+             let over_desc = unsafe { over.GetDesc() };
+             Some((
+                 over,
+                 D3D12_RESOURCE_STATES(over_state as i32),
+-                crate::compose::view(&desc)?,
++                base_view?,
+                 crate::compose::view(&over_desc)?,
+             ))
+         });
+@@ -10098,6 +10148,7 @@ impl Host {
+             format
+         };
+         let (width, height) = (desc.Width as u32, desc.Height);
++        crate::window::note_render((width, height));
+         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+         if presenter.is_none() {
+             *presenter = match self.presenter(width, height, format) {
+@@ -10110,17 +10161,24 @@ impl Host {
+         }
+         let state_u32 = state;
+         let p = presenter.as_mut()?;
+-        if planes.is_some() && p.composer.is_none() {
++        // A new mode, output or window size first: the window is moved and the
++        // display taken or given back, then the swap chain follows the output.
++        p.sync_window((width, height));
++        let asked = crate::window::output_size(p.hwnd, (width, height));
++        // The picture is scaled only where a view of it can be made.
++        let scaling = may_scale && asked != (width, height) && base_view.is_some();
++        let (out_width, out_height) = if scaling { asked } else { (width, height) };
++        if (planes.is_some() || scaling) && p.composer.is_none() {
+             match crate::compose::Composer::new(self, format) {
+                 Ok(c) => p.composer = Some(c),
+                 Err(e) => {
+-                    tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
++                    tracing::warn!(error = %e, "composer not made; showing the picture unscaled");
+                     drop(presenter);
+-                    return self.present_planes(texture, state_u32, None, frame);
++                    return self.present_planes_maybe_scaled(texture, state_u32, None, frame, false);
+                 }
+             }
+         }
+-        if (p.width, p.height, p.format) != (width, height, format) {
++        if (p.width, p.height, p.format) != (out_width, out_height, format) {
+             // Presents sent ahead hold back buffers until they have run.
+             settle_now(WHY_SYNC);
+             crate::streamline::resizing();
+@@ -10128,17 +10186,17 @@ impl Host {
+             // SAFETY: no back buffer is held; every submission was waited for.
+             let resized = unsafe {
+                 p.swap_chain
+-                    .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
++                    .ResizeBuffers(BUFFERS, out_width, out_height, format, chain_flags(p.tearing))
+             };
+             match resized {
+                 Ok(()) => {
+                     if p.format != format {
+                         p.composer = None;
+                     }
+-                    (p.width, p.height, p.format) = (width, height, format);
++                    (p.width, p.height, p.format) = (out_width, out_height, format);
+                     tracing::info!(
+-                        width,
+-                        height,
++                        width: out_width,
++                        height: out_height,
+                         format = format.0,
+                         frame,
+                         "the swap chain's buffers were made again for another size or format"
+@@ -10146,6 +10204,7 @@ impl Host {
+                     self.log_video_memory("right after the swap chain's buffers were made again");
+                 }
+                 Err(e) => {
++                    let (width, height) = (out_width, out_height);
+                     tracing::warn!(error = %e, width, height, "swap chain not resized");
+                     return None;
+                 }
+@@ -10157,7 +10216,7 @@ impl Host {
+                 Err(e) => {
+                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
+                     drop(presenter);
+-                    return self.present_planes(texture, state_u32, None, frame);
++                    return self.present_planes_maybe_scaled(texture, state_u32, None, frame, false);
+                 }
+             }
+         }
+@@ -10193,32 +10252,38 @@ impl Host {
+             copy.reset();
+             copy.keep(texture);
+             let list = &copy.list;
+-            let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
+-                copy.keep(over);
++            // The picture is drawn onto the back buffer, scaled to it: two
++            // planes when the title presents two, else the base alone (its own
++            // look, when only the output size differs).
++            let composed = if planes.is_some() || scaling {
++                let Some(base_fmt) = base_view else { return None };
+                 if let Some(composer) = p.composer.as_mut() {
+                     let mut pre = Vec::with_capacity(3);
+                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                         pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+                     }
+-                    if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+-                        pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
++                    if let Some((over, over_state, ..)) = planes {
++                        copy.keep(over);
++                        if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
++                            pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
++                        }
+                     }
+                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
+                     list.ResourceBarrier(&pre);
+                     let compose_slot = slot.map_or(0, |i| i + 1);
+-                    if let Err(err) = composer.record(
+-                        self,
+-                        compose_slot,
+-                        list,
+-                        [(texture, base_fmt), (over, over_fmt)],
+-                        &back,
+-                        (width, height),
+-                    ) {
++                    let pair = match planes {
++                        Some((over, _, _, over_fmt)) => [(texture, base_fmt), (over, over_fmt)],
++                        // The base twice: the shader over plane leaves it as it is.
++                        None => [(texture, base_fmt), (texture, base_fmt)],
++                    };
++                    if let Err(err) =
++                        composer.record(self, compose_slot, list, pair, &back, (out_width, out_height))
++                    {
+                         copy.close();
+                         drop(back);
+                         drop(presenter);
+                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
+-                        return self.present_planes(texture, state_u32, None, frame);
++                        return self.present_planes_maybe_scaled(texture, state_u32, None, frame, false);
+                     }
+                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                     if !ONCE.swap(true, Ordering::Relaxed) {
+@@ -10226,17 +10291,21 @@ impl Host {
+                             frame,
+                             width,
+                             height,
++                            out_width,
++                            out_height,
++                            overlay = planes.is_some(),
+                             base_format = base_fmt.0,
+-                            overlay_format = over_fmt.0,
+-                            "display output: compositing two planes (overlay active)"
++                            "display output: drawing the picture onto the output size"
+                         );
+                     }
+                     let mut post = Vec::with_capacity(3);
+                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                         post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
+                     }
+-                    if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+-                        post.push(transition(over, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, over_state));
++                    if let Some((over, over_state, ..)) = planes {
++                        if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
++                            post.push(transition(over, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, over_state));
++                        }
+                     }
+                     post.push(transition(
+                         &back,
+@@ -10321,9 +10390,9 @@ impl Host {
+             };
+             // The frame rate, the F3 panel and the F1 menu, onto what is shown
+             // (not onto the title's own frame, which the lines above read back).
+-            crate::fpsbox::draw(self, list, &back, (width, height, format));
+-            p.notice.draw(self, copy, &back, (width, height), format);
+-            crate::overlay::draw(self, list, &back, (width, height, format));
++            crate::fpsbox::draw(self, list, &back, (out_width, out_height, format));
++            p.notice.draw(self, copy, &back, (out_width, out_height), format);
++            crate::overlay::draw(self, list, &back, (out_width, out_height, format));
+             #[cfg(not(feature = "diagnostics"))]
+             let _ = frame;
+             if composed {
+@@ -10350,7 +10419,7 @@ impl Host {
+                 &self.device,
+                 &p.swap_chain,
+                 list,
+-                [width, height],
++                [out_width, out_height],
+                 format,
+                 (texture, state_u32),
+                 composed && overlay.is_some(),
+@@ -10491,6 +10560,14 @@ impl Host {
+             copy.close();
+             tracing::info!(width, height, format = format.0, "presenting to a window");
+             self.log_video_memory("right after the swap chain is made");
++            // Alt+Enter is ours ([`crate::window::alt_enter`]): DirectX must
++            // not take it as well. (`DXGI_MWA_NO_ALT_ENTER`, set for every
++            // branch, not only the proxied one above.)
++            if let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>() {
++                let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
++            }
++            let window = crate::window::spec();
++            crate::window::apply(hwnd, (width, height), window.mode);
+             Ok(Presenter {
+                 swap_chain,
+                 width,
+@@ -10499,6 +10576,7 @@ impl Host {
+                 copy,
+                 ahead: Vec::new(),
+                 hwnd,
++                window,
+                 meter: Meter::new(),
+                 composer: None,
+                 notice: panel::Notice::new(),
+diff --git a/crates/leonida-gpu/src/lib.rs b/crates/leonida-gpu/src/lib.rs
+index 89a1c8bf..e776681e 100644
+--- a/crates/leonida-gpu/src/lib.rs
++++ b/crates/leonida-gpu/src/lib.rs
+@@ -124,6 +124,8 @@ mod upload;
+ #[cfg(windows)]
+ mod watch;
+ #[cfg(windows)]
++pub mod window;
++#[cfg(windows)]
+ mod texback;
+ 
+ #[cfg(windows)]
+diff --git a/crates/leonida-gpu/src/menu.rs b/crates/leonida-gpu/src/menu.rs
+index 1f3591a6..d00166b6 100644
+--- a/crates/leonida-gpu/src/menu.rs
++++ b/crates/leonida-gpu/src/menu.rs
+@@ -627,6 +627,7 @@ mod tests {
+             [
+                 "LEONIDA_FPS_COUNTER",
+                 "LEONIDA_PANEL",
++                "LEONIDA_WINDOW_MODE",
+                 "LEONIDA_FRAME_INTERVAL_US"
+             ]
+         );
+diff --git a/crates/leonida-gpu/src/window.rs b/crates/leonida-gpu/src/window.rs
+new file mode 100644
+index 00000000..38c32317
+--- /dev/null
++++ b/crates/leonida-gpu/src/window.rs
+@@ -0,0 +1,612 @@
++//! Where the window goes and how the picture fills it (U-2).
++//!
++//! A console draws at its own size on the television and has no window. Here
++//! the title makes a window of its render size (3840x2160), which is bigger
++//! than most screens; `leonida_hle` shrinks it to fit. This module says where
++//! it goes instead: framed and centred (`windowed`), the whole monitor with no
++//! frame (`borderless`), or the same with the display switched to it
++//! (`fullscreen`), in the title's own render size (`native`, what the fork
++//! always did) or in one the player picks (`LEONIDA_RESOLUTION`).
++//!
++//! The swap chain follows the output size and a full-screen draw scales the
++//! picture into it ([`crate::compose`]), so the render size and the output
++//! size stay independent: the title keeps drawing what the console draws.
++//! Alt+Enter flips between `windowed` and the last other mode, and
++//! `LEONIDA_WINDOW_MODE` does the same from the F1 menu, live;
++//! `LEONIDA_ALT_ENTER=0` takes the key away.
++//!
++//! `LEONIDA_FULLSCREEN=1` and `LEONIDA_FULLSCREEN_RES` stay as the older form
++//! of the two settings: both are still read, the mode once at start and then
++//! as the starting value of `LEONIDA_WINDOW_MODE`.
++//!
++//! Everything here is called from a window's own thread (its procedure, or
++//! `leonida_hle`'s creation hook) and from the thread that presents. Only
++//! [`Presenter::sync_window`] switches the display itself, on the presenting
++//! thread, as DirectX asks.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
++
++use windows::Win32::Foundation::{BOOL, HWND};
++use windows_sys::Win32::Foundation::RECT;
++use windows_sys::Win32::Graphics::Gdi::{
++    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
++};
++use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
++use windows_sys::Win32::UI::WindowsAndMessaging as wm;
++
++use crate::switch;
++
++/// The window's mode, [`Mode::Windowed`] by default.
++pub(crate) const ENV_MODE: &str = "LEONIDA_WINDOW_MODE";
++/// The output size to show the picture at: `native`, `desktop` or `WIDTHxHEIGHT`.
++pub(crate) const ENV_RESOLUTION: &str = "LEONIDA_RESOLUTION";
++/// The older on/off form of [`ENV_MODE`] (`=1` is fullscreen).
++const ENV_FULLSCREEN: &str = "LEONIDA_FULLSCREEN";
++/// The older form of [`ENV_RESOLUTION`], used while fullscreen.
++const ENV_FULLSCREEN_RES: &str = "LEONIDA_FULLSCREEN_RES";
++/// A smaller window than the output size, for people who want one, as `WIDTHxHEIGHT`.
++const ENV_WINDOW_MAX: &str = "LEONIDA_WINDOW_MAX";
++/// Alt+Enter flips the mode, unless this is `0`.
++const ENV_ALT_ENTER: &str = "LEONIDA_ALT_ENTER";
++
++/// 320x200 and 16384x16384 are D3D12's and any swap chain's limits with room
++/// to spare; a size outside them would fail to present at all.
++const SMALLEST: u32 = 320;
++const LARGEST: u32 = 16384;
++
++/// Where the picture goes.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Mode {
++    /// A frame, a close button and a title bar, centred on the monitor.
++    #[default]
++    Windowed,
++    /// The monitor, no frame, the desktop showing through nothing.
++    Borderless,
++    /// [`Mode::Borderless`], with the display switched to the picture's size
++    /// (the monitor's own, here) so nothing composites it.
++    Fullscreen,
++}
++
++impl Mode {
++    /// The mode a `LEONIDA_WINDOW_MODE` value names: its number or its word.
++    pub(crate) fn parse(value: &str) -> Option<Self> {
++        Some(match value.trim().to_ascii_lowercase().as_str() {
++            "0" | "windowed" | "window" => Mode::Windowed,
++            "1" | "borderless" | "bfull" => Mode::Borderless,
++            "2" | "fullscreen" | "full" => Mode::Fullscreen,
++            _ => return None,
++        })
++    }
++
++    fn number(self) -> &'static str {
++        match self {
++            Mode::Windowed => "0",
++            Mode::Borderless => "1",
++            Mode::Fullscreen => "2",
++        }
++    }
++
++    /// Whether the window covers the monitor without a frame.
++    /// Whether the window covers the monitor without a frame.
++    pub fn covers(self) -> bool {
++        self != Mode::Windowed
++    }
++}
++
++/// The size the picture is shown at on screen.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Output {
++    /// The title's render size: the console's picture, unscaled.
++    #[default]
++    Native,
++    /// The monitor's size: the sharpest a stretched picture can look.
++    Desktop,
++    /// A size the player picked.
++    Fixed(u32, u32),
++}
++
++impl Output {
++    /// The output a `LEONIDA_RESOLUTION` value names, clamped to what a swap
++    /// chain takes. `None` for anything else.
++    pub(crate) fn parse(value: &str) -> Option<Self> {
++        let value = value.trim();
++        if value.is_empty() || value.eq_ignore_ascii_case("native") {
++            return Some(Output::Native);
++        }
++        if value.eq_ignore_ascii_case("desktop") {
++            return Some(Output::Desktop);
++        }
++        let (width, height) = value.split_once(['x', 'X'])?;
++        let (width, height) = (width.trim().parse().ok()?, height.trim().parse().ok()?);
++        Some(Output::Fixed(
++            width.clamp(SMALLEST, LARGEST),
++            height.clamp(SMALLEST, LARGEST),
++        ))
++    }
++}
++
++/// What the player asked for: a mode and an output size.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Spec {
++    pub mode: Mode,
++    pub output: Output,
++}
++
++impl Spec {
++    /// The size of the window's client area for a render size of `render` on a
++    /// `monitor` of `monitor` pixels: the monitor itself for the modes that
++    /// cover it, else the output size, capped by `LEONIDA_WINDOW_MAX`.
++    pub fn client(&self, render: (u32, u32), monitor: (u32, u32)) -> (u32, u32) {
++        let monitor = (monitor.0.max(SMALLEST), monitor.1.max(SMALLEST));
++        if self.mode.covers() {
++            return monitor;
++        }
++        let asked = match self.output {
++            Output::Native => render,
++            Output::Desktop => monitor,
++            Output::Fixed(width, height) => (width, height),
++        };
++        let asked = (asked.0.clamp(SMALLEST, monitor.0), asked.1.clamp(SMALLEST, monitor.1));
++        match window_limit() {
++            Some(limit) => (
++                asked.0.min(limit.0).max(SMALLEST),
++                asked.1.min(limit.1).max(SMALLEST),
++            ),
++            None => asked,
++        }
++    }
++}
++
++
++fn mode() -> Mode {
++    static AT_START: OnceLock<Mode> = OnceLock::new();
++    let at_start = *AT_START.get_or_init(|| {
++        // The older on/off setting still counts, as the value the new one
++        // starts at, and is handed to it so the F1 menu shows it.
++        if leonida_core::switches::text(ENV_MODE).trim().is_empty() && switch::on(ENV_FULLSCREEN) {
++            let _ = leonida_core::switches::set(ENV_MODE, Mode::Fullscreen.number());
++            return Mode::Fullscreen;
++        }
++        Mode::Windowed
++    });
++    // A change from the menu or Alt+Enter wins over the value at the start.
++    match Mode::parse(&leonida_core::switches::text(ENV_MODE)) {
++        Some(chosen) => chosen,
++        None => at_start,
++    }
++}
++
++fn output() -> Output {
++    static OUTPUT: OnceLock<Output> = OnceLock::new();
++    *OUTPUT.get_or_init(|| {
++        for name in [ENV_RESOLUTION, ENV_FULLSCREEN_RES] {
++            let Ok(value) = std::env::var(name) else { continue };
++            match Output::parse(&value) {
++                Some(output) => {
++                    if name == ENV_FULLSCREEN_RES {
++                        tracing::info!(%value, "resolution from {ENV_FULLSCREEN_RES}");
++                    }
++                    return output;
++                }
++                None => tracing::warn!(
++                    %value,
++                    "ignoring {name}; expected native, desktop or WIDTHxHEIGHT"
++                ),
++            }
++        }
++        if switch::on(ENV_FULLSCREEN) {
++            Output::Desktop
++        } else {
++            Output::Native
++        }
++    })
++}
++
++/// What the player asked for now.
++pub fn spec() -> Spec {
++    Spec {
++        mode: mode(),
++        output: output(),
++    }
++}
++
++fn window_limit() -> Option<(u32, u32)> {
++    static LIMIT: OnceLock<Option<(u32, u32)>> = OnceLock::new();
++    *LIMIT.get_or_init(|| {
++        let value = std::env::var(ENV_WINDOW_MAX).ok()?;
++        let parsed = Output::parse(&value).and_then(|output| match output {
++            Output::Fixed(width, height) => Some((width, height)),
++            _ => None,
++        });
++        if parsed.is_none() {
++            tracing::warn!(%value, "ignoring invalid {ENV_WINDOW_MAX}; expected WIDTHxHEIGHT");
++        }
++        parsed
++    })
++}
++
++/// The render size of the last frame presented, for a mode change that has no
++/// frame of its own to carry the size (Alt+Enter on the window's thread).
++static RENDER: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
++
++/// The presenter remembers each frame's render size here.
++pub(crate) fn note_render((width, height): (u32, u32)) {
++    RENDER[0].store(width, Ordering::Relaxed);
++    RENDER[1].store(height, Ordering::Relaxed);
++}
++
++fn render() -> (u32, u32) {
++    (
++        RENDER[0].load(Ordering::Relaxed).max(SMALLEST),
++        RENDER[1].load(Ordering::Relaxed).max(SMALLEST),
++    )
++}
++
++/// The monitor `hwnd` is on, its rectangle, and its size.
++fn monitor(hwnd: HWND) -> (RECT, (u32, u32)) {
++    let mut info = MONITORINFO {
++        cbSize: size_of::<MONITORINFO>() as u32,
++        ..Default::default()
++    };
++    // SAFETY: our own information structure, filled for the nearest monitor.
++    let found = unsafe {
++        let monitor = MonitorFromWindow(hwnd.0.cast(), MONITOR_DEFAULTTONEAREST);
++        !monitor.is_null() && GetMonitorInfoW(monitor, &raw mut info) != 0
++    };
++    if !found {
++        return (RECT::default(), (0, 0));
++    }
++    let area = info.rcMonitor;
++    let size = (
++        (area.right - area.left).max(1) as u32,
++        (area.bottom - area.top).max(1) as u32,
++    );
++    (area, size)
++}
++
++/// The output size the picture is shown at for `render` on `hwnd`'s monitor,
++/// in the current mode: the client size, except that the modes that cover the
++/// monitor show the picture at the monitor's size whatever else is chosen.
++pub(crate) fn output_size(hwnd: HWND, render: (u32, u32)) -> (u32, u32) {
++    let (_, monitor) = monitor(hwnd);
++    if monitor == (0, 0) {
++        return render;
++    }
++    spec().client(render, monitor)
++}
++
++/// Whether Alt+Enter is answered at all: unless `LEONIDA_ALT_ENTER=0`.
++pub fn alt_enter_wanted() -> bool {
++    static WANTED: OnceLock<bool> = OnceLock::new();
++    *WANTED.get_or_init(|| std::env::var_os(ENV_ALT_ENTER).is_none_or(|v| v != "0"))
++}
++
++/// The mode Alt+Enter returns to from windowed: the last one that was not.
++static LAST_COVERING: AtomicU8 = AtomicU8::new(1);
++
++/// The mode is chosen through the switch, so the menu and the settings file
++/// see it too; where that fails (a switch list without [`ENV_MODE`]) the
++/// window is still moved from here.
++static OVERRIDE: AtomicBool = AtomicBool::new(false);
++static CHOSEN: AtomicU8 = AtomicU8::new(0);
++
++fn choose(mode: Mode) {
++    CHOSEN.store(mode as u8, Ordering::Relaxed);
++    if !leonida_core::switches::set(ENV_MODE, mode.number()) {
++        OVERRIDE.store(true, Ordering::Relaxed);
++    }
++}
++
++/// The mode the window should be in, with [`choose`]'s fallback.
++fn wanted() -> Mode {
++    if OVERRIDE.load(Ordering::Relaxed) {
++        return match CHOSEN.load(Ordering::Relaxed) {
++            1 => Mode::Borderless,
++            2 => Mode::Fullscreen,
++            _ => Mode::Windowed,
++        };
++    }
++    spec().mode
++}
++
++/// Alt+Enter: windowed from a covering mode, the last covering mode from
++/// windowed. Whether it went to a covering mode.
++pub fn alt_enter(hwnd: HWND) -> bool {
++    let _ = hwnd;
++    if !alt_enter_wanted() {
++        return false;
++    }
++    let next = match wanted() {
++        Mode::Windowed => match LAST_COVERING.load(Ordering::Relaxed) {
++            2 => Mode::Fullscreen,
++            _ => Mode::Borderless,
++        },
++        covering => {
++            LAST_COVERING.store(covering as u8, Ordering::Relaxed);
++            Mode::Windowed
++        }
++    };
++    choose(next);
++    tracing::info!(mode = ?next, "Alt+Enter");
++    next.covers()
++}
++
++/// The window bits that stay whatever the mode: it is shown, nothing clips it
++/// and it keeps its enabled state.
++const KEEP_STYLE: u32 = wm::WS_VISIBLE | wm::WS_CLIPCHILDREN | wm::WS_DISABLED;
++/// The bits that only a covering window must not have.
++const LOSE_STYLE: u32 = wm::WS_MAXIMIZE | wm::WS_MINIMIZE;
++
++/// The window styles for `mode`, keeping the bits of `current` that are not
++/// about the frame: a frame and a caption for [`Mode::Windowed`], neither for
++/// the modes that cover the monitor.
++fn restyled(current: u32, mode: Mode) -> u32 {
++    let kept = current & KEEP_STYLE & !LOSE_STYLE;
++    match mode {
++        Mode::Windowed => kept | wm::WS_OVERLAPPEDWINDOW | wm::WS_CLIPCHILDREN,
++        _ => kept | wm::WS_POPUP | wm::WS_CLIPCHILDREN,
++    }
++}
++
++/// The window's rectangle for a `client` area in `mode`: the frame's own size
++/// added around a framed window (for the window's DPI), the client size for
++/// one without a frame.
++fn window_rect(client: (u32, u32), mode: Mode, dpi: u32) -> RECT {
++    let mut rect = RECT {
++        left: 0,
++        top: 0,
++        right: client.0 as i32,
++        bottom: client.1 as i32,
++    };
++    let style = match mode {
++        Mode::Windowed => wm::WS_OVERLAPPEDWINDOW,
++        _ => wm::WS_POPUP,
++    };
++    // SAFETY: our own rectangle, grown by the system for the frame.
++    let grown = unsafe { AdjustWindowRectExForDpi(&raw mut rect, style, 0, 0, dpi) };
++    if grown == 0 {
++        return RECT { right: client.0 as i32, bottom: client.1 as i32, ..Default::default() };
++    }
++    rect
++}
++
++/// Where a `size` window centred on `area` goes.
++fn centred(area: &RECT, size: (i32, i32)) -> (i32, i32) {
++    (
++        area.left + ((area.right - area.left) - size.0) / 2,
++        area.top + ((area.bottom - area.top) - size.1) / 2,
++    )
++}
++
++/// Puts `hwnd`'s styles and place right for `mode` and its output size, on
++/// the monitor it is on, without showing it: for the creation hook, which
++/// has no frame's size yet. Returns `mode`.
++pub fn place(hwnd: HWND, render: (u32, u32), mode: Mode) -> Mode {
++    if hwnd.is_null() {
++        return mode;
++    }
++    let (area, monitor_size) = monitor(hwnd);
++    let client = Spec { mode, ..spec() }.client(render, monitor_size);
++    let window = hwnd.0.cast();
++    // SAFETY: our window: its styles are read and written whole, and the
++    // placement is ours to set.
++    unsafe {
++        let dpi = GetDpiForWindow(window);
++        let dpi = if dpi == 0 { 96 } else { dpi };
++        let current = wm::GetWindowLongPtrW(window, wm::GWL_STYLE) as u32;
++        let style = restyled(current, mode);
++        if style != current {
++            wm::SetWindowLongPtrW(window, wm::GWL_STYLE, style as isize);
++        }
++        if mode.covers() {
++            let current = wm::GetWindowLongPtrW(window, wm::GWL_EXSTYLE) as u32;
++            let edges = wm::WS_EX_CLIENTEDGE
++                | wm::WS_EX_WINDOWEDGE
++                | wm::WS_EX_DLGMODALFRAME
++                | wm::WS_EX_STATICEDGE;
++            if current & edges != 0 {
++                wm::SetWindowLongPtrW(window, wm::GWL_EXSTYLE, (current & !edges) as isize);
++            }
++        }
++        let frame = window_rect(client, mode, dpi);
++        let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
++        let (x, y) = match mode {
++            Mode::Windowed => {
++                let mut bounds = area;
++                let mut work = RECT::default();
++                let known =
++                    wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0);
++                if known != 0 {
++                    bounds = work;
++                }
++                centred(&bounds, (width, height))
++            }
++            _ => (area.left, area.top),
++        };
++        wm::SetWindowPos(
++            window,
++            std::ptr::null_mut(),
++            x,
++            y,
++            width,
++            height,
++            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
++        );
++    }
++    mode
++}
++
++/// [`place`] for a window handle as a plain pointer (the HLE side's `HWND`).
++pub fn place_raw(hwnd: *mut std::ffi::c_void, render: (u32, u32), mode: Mode) {
++    place(HWND(hwnd), render, mode);
++}
++
++/// [`apply`], and shows the window: for the presenter, which runs with a frame
++/// to fill it.
++pub(crate) fn apply(hwnd: HWND, render: (u32, u32), mode: Mode) -> Mode {
++    let mode = place(hwnd, render, mode);
++    if !hwnd.is_null() {
++        // SAFETY: our window, shown by us.
++        unsafe { wm::ShowWindow(hwnd.0.cast(), wm::SW_SHOWNORMAL) };
++    }
++    mode
++}
++
++/// A covering window the display would not switch to: it stays covering over
++/// the desktop, and a note says so once.
++pub(crate) fn exclusive_refused(hwnd: HWND, error: &windows::core::Error) {
++    static ONCE: AtomicBool = AtomicBool::new(false);
++    if ONCE.swap(true, Ordering::Relaxed) {
++        return;
++    }
++    tracing::warn!(
++        code = %error,
++        "the display would not switch to the game's size; showing it over the desktop instead"
++    );
++    choose(Mode::Borderless);
++    apply(hwnd, render(), Mode::Borderless);
++}
++
++/// The swap chain's half of [`Mode::Fullscreen`], called from the thread that
++/// presents (DirectX wants that thread).
++pub(crate) trait WindowSync {
++    /// Takes the display, or gives it back.
++    fn set_exclusive(&self, on: bool) -> windows::core::Result<()>;
++}
++
++impl WindowSync for windows::Win32::Graphics::Dxgi::IDXGISwapChain3 {
++    fn set_exclusive(&self, on: bool) -> windows::core::Result<()> {
++        // SAFETY: a plain state change with no target output.
++        if !on {
++            return unsafe { self.SetFullscreenState(BOOL(0), None) };
++        }
++        // SAFETY: the output the window is on, and a plain state change with
++        // an output the swap chain's own factory made.
++        match unsafe { self.GetContainingOutput() } {
++            Ok(output) => unsafe { self.SetFullscreenState(BOOL(1), Some(&output)) },
++            // SAFETY: as above, DirectX picking the output.
++            Err(_) => unsafe { self.SetFullscreenState(BOOL(1), None) },
++        }
++    }
++}
++
++/// [`alt_enter`] for a window handle as a plain pointer (the HLE side's `HWND`).
++pub fn alt_enter_raw(hwnd: *mut std::ffi::c_void) -> bool {
++    alt_enter(HWND(hwnd))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn every_mode_parses_from_its_number_and_its_word() {
++        for (value, mode) in [
++            ("0", Mode::Windowed),
++            ("windowed", Mode::Windowed),
++            ("1", Mode::Borderless),
++            ("borderless", Mode::Borderless),
++            ("2", Mode::Fullscreen),
++            ("FULLSCREEN", Mode::Fullscreen),
++        ] {
++            assert_eq!(Mode::parse(value), Some(mode), "{value}");
++        }
++        for value in ["", "3", "window", "full-screen", "on"] {
++            assert_eq!(Mode::parse(value), None, "{value}");
++        }
++    }
++
++    #[test]
++    fn the_older_fullscreen_on_off_is_two_modes_and_never_windowed() {
++        for (value, mode) in [("1", Mode::Fullscreen), ("2", Mode::Borderless)] {
++            assert_eq!(Mode::parse(value), Some(mode));
++        }
++        assert_eq!(Mode::parse("0"), Some(Mode::Windowed));
++    }
++
++    #[test]
++    fn a_resolution_parses_its_words_and_sizes() {
++        assert_eq!(Output::parse(""), Some(Output::Native));
++        assert_eq!(Output::parse(" native "), Some(Output::Native));
++        assert_eq!(Output::parse("Desktop"), Some(Output::Desktop));
++        assert_eq!(Output::parse("1920x1080"), Some(Output::Fixed(1920, 1080)));
++        assert_eq!(Output::parse("2560X1440"), Some(Output::Fixed(2560, 1440)));
++        assert_eq!(Output::parse("640x480"), Some(Output::Fixed(640, 480)));
++    }
++
++    #[test]
++    fn a_resolution_outside_what_a_swap_chain_takes_is_clamped() {
++        assert_eq!(Output::parse("1x1"), Some(Output::Fixed(SMALLEST, SMALLEST)));
++        assert_eq!(Output::parse("99999x99999"), Some(Output::Fixed(LARGEST, LARGEST)));
++    }
++
++    #[test]
++    fn other_resolutions_are_none() {
++        for value in ["1920", "1920x", "x1080", "big", "1920 by 1080"] {
++            assert_eq!(Output::parse(value), None, "{value}");
++        }
++    }
++
++    #[test]
++    fn the_title_size_is_the_window_when_native() {
++        let spec = Spec { mode: Mode::Windowed, output: Output::Native };
++        assert_eq!(spec.client((3840, 2160), (2560, 1440)), (2560, 1440));
++        let spec = Spec { mode: Mode::Windowed, output: Output::Native };
++        assert_eq!(spec.client((1920, 1080), (2560, 1440)), (1920, 1080));
++    }
++
++    #[test]
++    fn a_covering_window_is_the_monitor_whatever_the_output() {
++        for mode in [Mode::Borderless, Mode::Fullscreen] {
++            for output in [Output::Native, Output::Desktop, Output::Fixed(800, 600)] {
++                let spec = Spec { mode, output };
++                assert_eq!(spec.client((3840, 2160), (2560, 1440)), (2560, 1440));
++            }
++        }
++    }
++
++    #[test]
++    fn a_picked_size_is_clamped_to_the_monitor() {
++        let spec = Spec { mode: Mode::Windowed, output: Output::Fixed(3840, 2160) };
++        assert_eq!(spec.client((3840, 2160), (2560, 1440)), (2560, 1440));
++        let spec = Spec { mode: Mode::Windowed, output: Output::Desktop };
++        assert_eq!(spec.client((1280, 720), (2560, 1440)), (2560, 1440));
++    }
++
++    #[test]
++    fn a_frame_is_added_around_a_framed_window_and_not_around_a_covering_one() {
++        let framed = window_rect((800, 600), Mode::Windowed, 96);
++        assert!(framed.right - framed.left > 800, "{framed:?}");
++        assert!(framed.bottom - framed.top > 600, "{framed:?}");
++        let bare = window_rect((800, 600), Mode::Fullscreen, 96);
++        assert_eq!((bare.right - bare.left, bare.bottom - bare.top), (800, 600));
++    }
++
++    #[test]
++    fn a_window_is_centred_on_the_area_it_goes_on() {
++        let area = RECT { left: 100, top: 50, right: 1100, bottom: 750 };
++        assert_eq!(centred(&area, (400, 300)), (400, 275));
++    }
++
++    #[test]
++    fn a_framed_window_keeps_its_shown_bit_and_a_covering_one_loses_its_frame() {
++        let framed = restyled(wm::WS_VISIBLE | wm::WS_OVERLAPPEDWINDOW, Mode::Windowed);
++        assert_eq!(framed & wm::WS_VISIBLE, wm::WS_VISIBLE);
++        assert_ne!(framed & wm::WS_CAPTION, 0);
++        let covering = restyled(wm::WS_VISIBLE | wm::WS_OVERLAPPEDWINDOW, Mode::Borderless);
++        assert_eq!(covering & wm::WS_POPUP, wm::WS_POPUP);
++        assert_eq!(covering & wm::WS_CAPTION, 0);
++        assert_eq!(covering & wm::WS_VISIBLE, wm::WS_VISIBLE);
++    }
++
++    #[test]
++    fn alt_enter_flips_between_windowed_and_the_last_covering_mode() {
++        let _ = leonida_core::switches::set(ENV_MODE, "0");
++        assert_eq!(wanted(), Mode::Windowed);
++        assert!(alt_enter(HWND::default()));
++        assert!(wanted().covers());
++        assert!(!alt_enter(HWND::default()));
++        assert_eq!(wanted(), Mode::Windowed);
++    }
++}
+\ No newline at end of file
+diff --git a/crates/leonida-hle/src/modules/lifecycle.rs b/crates/leonida-hle/src/modules/lifecycle.rs
+index adb9d2e9..726528d1 100644
+--- a/crates/leonida-hle/src/modules/lifecycle.rs
++++ b/crates/leonida-hle/src/modules/lifecycle.rs
+@@ -16,7 +16,7 @@ use std::time::Duration;
+ use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+ use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+ use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU, VK_RETURN};
+ use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
+ use windows_sys::core::{PCSTR, PCWSTR, w};
+ 
+@@ -100,29 +100,31 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration:
+ /// title's window from the others of the process.
+ const TITLE_PROC: PCWSTR = w!("leonida.wndproc");
+ 
+-/// Fullscreen and the English keyboard are asked for (`=1`, or the
+-/// launcher): left unset, the window and input stay as before. The mouse
+-/// capture is live ([`capture_wanted`]).
++/// The English keyboard is asked for (`=1`, or the launcher): left unset,
++/// input stays as before. The mouse capture is live ([`capture_wanted`]) and
++/// so is the window's mode (`leonida_gpu::window`).
+ pub(super) fn enabled(name: &str) -> bool {
+     std::env::var_os(name).is_some_and(|v| v == "1")
+ }
+ 
+-fn fullscreen(hwnd: HWND) {
+-    if !enabled("LEONIDA_FULLSCREEN") {
++/// A window that will cover the screen loses its frame before it is first
++/// shown, at the size [`fit`] gave it: the presenter lays the mode out again
++/// with the picture's size and switches the display for fullscreen.
++fn covering(hwnd: HWND) {
++    let mode = leonida_gpu::window::spec().mode;
++    if !mode.covers() {
+         return;
+     }
+-    // SAFETY: this thread owns the newly created top-level window.
+-    unsafe {
+-        let (width, height) = std::env::var("LEONIDA_FULLSCREEN_RES")
+-            .ok().as_deref().and_then(parse_window_limit)
+-            .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
+-        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+-        let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+-        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32);
+-        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE)) as i32);
+-        wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, width, height,
+-            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+-    }
++    // SAFETY: this thread owns the window it just created.
++    let (width, height) = unsafe {
++        let mut client = RECT::default();
++        if wm::GetClientRect(hwnd, &raw mut client) == 0 {
++            (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN))
++        } else {
++            (client.right.max(1), client.bottom.max(1))
++        }
++    };
++    leonida_gpu::window::place_raw(hwnd, (width as u32, height as u32), mode);
+ }
+ 
+ fn english_input() {
+@@ -308,48 +310,53 @@ pub extern "system" fn CreateWindowExA(
+ 
+ /// A console title sizes its window to its render target (
+ /// the title: 3840x2160 on a Series X), which can exceed the host's screen.
+-/// A top-level window larger than the work area is shrunk to fit, keeping
+-/// its proportions, and centred; what it shows is scaled to it (the swap
+-/// chain stretches). `LEONIDA_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
+-/// limit without changing the title's render targets.
++/// A top-level window is instead given the size the picture will be shown at
++/// (`leonida_gpu::window`: the monitor for a covering mode, else the chosen
++/// output size or the render size capped to the monitor, and
++/// `LEONIDA_WINDOW_MAX`), and centred, or put at the monitor's corner for a
++/// covering mode. What it shows is scaled to it.
+ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+     let mut area = RECT::default();
+     // SAFETY: `area` receives the primary monitor's work area.
+     let known =
+         unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
+-    let limit = window_limit();
+-    let fitted = fit_with_limit(&area, width, height, limit);
+-    if !parent.is_null() || known == 0 || fitted == (width, height) {
++    if !parent.is_null() || known == 0 || width <= 0 || height <= 0 {
++        return (x, y, width, height);
++    }
++    let monitor = (
++        (area.right - area.left).max(1) as u32,
++        (area.bottom - area.top).max(1) as u32,
++    );
++    let spec = leonida_gpu::window::spec();
++    let (w, h) = spec.client((width as u32, height as u32), monitor);
++    let (w, h) = (w as i32, h as i32);
++    if (w, h) == (width, height) {
+         return (x, y, width, height);
+     }
+-    tracing::info!(width, height, to = ?fitted, ?limit, "title window fitted to the screen");
+-    let (w, h) = fitted;
++    tracing::info!(
++        width,
++        height,
++        to = ?(w, h),
++        mode = ?spec.mode,
++        output = ?spec.output,
++        "title window placed for the screen"
++    );
++    if spec.mode.covers() {
++        return (area.left, area.top, w, h);
++    }
+     let left = area.left + (area.right - area.left - w) / 2;
+     let top = area.top + (area.bottom - area.top - h) / 2;
+     (left, top, w, h)
+ }
+ 
++#[cfg(test)]
+ fn parse_window_limit(value: &str) -> Option<(i32, i32)> {
+     let (width, height) = value.trim().split_once(['x', 'X'])?;
+     let (width, height) = (width.trim().parse().ok()?, height.trim().parse().ok()?);
+     (width > 0 && height > 0).then_some((width, height))
+ }
+ 
+-fn window_limit() -> Option<(i32, i32)> {
+-    static LIMIT: std::sync::OnceLock<Option<(i32, i32)>> = std::sync::OnceLock::new();
+-    *LIMIT.get_or_init(|| {
+-        let value = std::env::var_os("LEONIDA_WINDOW_MAX")?;
+-        let parsed = value.to_str().and_then(parse_window_limit);
+-        if parsed.is_none() {
+-            tracing::warn!(
+-                ?value,
+-                "ignoring invalid LEONIDA_WINDOW_MAX; expected positive WIDTHxHEIGHT"
+-            );
+-        }
+-        parsed
+-    })
+-}
+-
++#[cfg(test)]
+ fn fit_with_limit(
+     area: &RECT,
+     width: i32,
+@@ -370,6 +377,7 @@ fn fit_with_limit(
+ 
+ /// `width` x `height` scaled down to fit `area`, or unchanged if it fits
+ /// (or is `CW_USEDEFAULT`).
++#[cfg(test)]
+ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
+     let (aw, ah) = (area.right - area.left, area.bottom - area.top);
+     if width <= 0 || height <= 0 || aw <= 0 || ah <= 0 || (width <= aw && height <= ah) {
+@@ -397,7 +405,7 @@ fn hook(hwnd: HWND) {
+         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
+         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+         if wm::GetParent(hwnd).is_null() {
+-            fullscreen(hwnd);
++            covering(hwnd);
+             english_input();
+             TOP_WINDOW.store(hwnd as usize, Ordering::Relaxed);
+             capture_mouse(hwnd, true);
+@@ -428,6 +436,18 @@ extern "system" fn window_proc(
+     }
+     // A user close (close button, Alt+F4, window or taskbar menu); a
+     // console title never sees one, nor a WM_CLOSE from it.
++    // Alt+Enter switches between the framed window and the last covering
++    // mode; the presenter lays it out at the next frame. Taken here so the
++    // title's own toggle does not run as well.
++    if message == wm::WM_SYSKEYDOWN
++        && wparam == VK_RETURN as usize
++        && lparam & (1 << 29) != 0
++        && hwnd as usize == TOP_WINDOW.load(Ordering::Relaxed)
++        && leonida_gpu::window::alt_enter_wanted()
++    {
++        leonida_gpu::window::alt_enter_raw(hwnd);
++        return 0;
++    }
+     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+         end_title("window closed", Box::new(|| {}));
+         return 0;
+@@ -756,7 +776,10 @@ mod tests {
+         let mut text = [0u16; 16];
+         // SAFETY: our window; the buffer holds 16 characters.
+         unsafe {
+-            assert_eq!(wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_POPUP != 0, enabled("LEONIDA_FULLSCREEN"));
++            assert_eq!(
++                wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_POPUP != 0,
++                leonida_gpu::window::spec().mode.covers()
++            );
+             wm::SetWindowTextW(hwnd, w!("after"));
+             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 16);
+             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
+@@ -768,6 +791,8 @@ mod tests {
+     thread_local! {
+         /// The system commands `recording` received, low four bits cleared.
+         static COMMANDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
++        /// Key presses `recording` received, as their message numbers.
++        static PRESSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+     }
+ 
+     /// Stands in for a title's procedure: notes system commands and acts
+@@ -778,6 +803,9 @@ mod tests {
+         wparam: WPARAM,
+         lparam: LPARAM,
+     ) -> LRESULT {
++        if message == wm::WM_SYSKEYDOWN {
++            PRESSES.with(|p| p.set(p.get() + 1));
++        }
+         if message == wm::WM_SYSCOMMAND {
+             COMMANDS.with(|c| c.borrow_mut().push(wparam & 0xFFF0));
+             return 0;
+@@ -824,4 +852,43 @@ mod tests {
+         let seen = COMMANDS.with(|c| c.borrow().clone());
+         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+     }
++
++    #[test]
++    fn alt_enter_switches_the_mode_and_does_not_reach_the_title() {
++        let null = std::ptr::null_mut();
++        let hwnd = CreateWindowExW(
++            0,
++            w!("STATIC"),
++            w!("keys"),
++            0,
++            0,
++            0,
++            10,
++            10,
++            null,
++            null,
++            null,
++            std::ptr::null(),
++        );
++        assert!(!hwnd.is_null());
++        if !leonida_gpu::window::alt_enter_wanted() {
++            // SAFETY: our window.
++            unsafe { wm::DestroyWindow(hwnd) };
++            eprintln!("skipping the Alt+Enter press: LEONIDA_ALT_ENTER=0");
++            return;
++        }
++        // SAFETY: our window, owned by this thread, so the press is handled
++        // before SendMessageW returns.
++        unsafe {
++            let title = wm::GetPropW(hwnd, TITLE_PROC);
++            wm::SetPropW(hwnd, TITLE_PROC, recording as *const () as *mut c_void);
++            // Alt held: bit 29 of the message's parameter.
++            wm::SendMessageW(hwnd, wm::WM_SYSKEYDOWN, VK_RETURN as usize, LPARAM::from(1 << 29));
++            wm::SetPropW(hwnd, TITLE_PROC, title);
++            wm::DestroyWindow(hwnd);
++        }
++        assert_eq!(PRESSES.with(|p| p.get()), 0, "the title's procedure saw the press");
++        assert!(leonida_gpu::window::spec().mode.covers(), "the mode was left framed");
++        leonida_core::switches::set("LEONIDA_WINDOW_MODE", "0");
++    }
+ }
+diff --git a/docs/notes/2026-11-29-window-modes.md b/docs/notes/2026-11-29-window-modes.md
+new file mode 100644
+index 00000000..007400ac
+--- /dev/null
++++ b/docs/notes/2026-11-29-window-modes.md
+@@ -0,0 +1,35 @@
++# U-2: the window's mode and output size, on PC
++
++The fork showed the game in a framed window fitted to the screen and offered no way to cover it: a
++console title draws at 3840x2160 and has no window of its own, and `leonida_hle` shrank whatever window
++the title made to the work area. Fullscreen and a smaller output were open as U-2.
++
++## What changed
++
++`leonida-gpu::window` is new. It names the mode (`windowed`, `borderless`, `fullscreen`) and the output
++(`native`, `desktop`, `WIDTHxHEIGHT`), reads them from `LEONIDA_WINDOW_MODE` and `LEONIDA_RESOLUTION`
++(both live through the settings file; `LEONIDA_WINDOW_MODE` also has a row of its own in `F1`), sizes and
++centres the window, and strips its frame for the modes that cover the screen. Alt+Enter flips between
++the framed window and the last covering mode from the title's own procedure
++(`leonida_hle::modules::lifecycle`), and `LEONIDA_ALT_ENTER=0` takes the key away.
++
++The render size does not change: the swap chain follows the output size instead, and the picture is
++scaled into it by the same full-screen draw that composes the game's two planes (`compose`), so the
++title keeps drawing what the console draws. `fullscreen` asks DirectX to take the display
++(`SetFullscreenState`, on the presenting thread, after every flight in the air has settled); a refusal
++warns once and stays borderless over the desktop.
++
++Frame generation is turned off across a change, as Streamline's guide (12.0) asks, and DirectX's own
++Alt+Enter is taken off the window (`DXGI_MWA_NO_ALT_ENTER`), so there is one toggle and not two.
++
++`LEONIDA_FULLSCREEN=1` and `LEONIDA_FULLSCREEN_RES=WIDTHxHEIGHT` still work. They seed the mode and the
++output at start and put `LEONIDA_WINDOW_MODE=2` into the settings file, so the menu shows what the run
++did.
++
++## What is unmeasured
++
++No run was made: there is no toolchain on the machine this was written on. Untested, in order of worry:
++frame times at each mode (a covering window should be cheaper than the compositor, a scaled output is a
++blit and a draw more), the exclusive switch on a second screen and at a resolution the monitor does not
++report, DPI at other than 100%, the picture at every `LEONIDA_RESOLUTION` value, and the menu row while
++a mode change is under way. `gpu-profiles.json` has no profile for any of it yet.
+diff --git a/leonida.example.toml b/leonida.example.toml
+index 5d800e8c..44b55c6a 100644
+--- a/leonida.example.toml
++++ b/leonida.example.toml
+@@ -38,6 +38,12 @@ test_titles = []
+ # indirect_gather = true       # LEONIDA_INDIRECT_GATHER
+ # card_rehash_runs = true      # LEONIDA_CARD_REHASH_RUNS
+ 
++# The window and how large the picture is shown. The game keeps drawing at the
++# console's size; a smaller output is scaled up. Alt+Enter and WINDOW in F1
++# change the mode while the game runs.
++# window_mode = "0"            # LEONIDA_WINDOW_MODE: 0 (windowed) | 1 (borderless) | 2 (fullscreen)
++# resolution = "native"        # LEONIDA_RESOLUTION: native | desktop | WIDTHxHEIGHT
++
+ # These experimental settings are NOT enabled automatically.
+ # card_windows_mb = 0          # LEONIDA_CARD_WINDOWS_MB: limit in MiB, 0 disables
+ # window_upload = false        # LEONIDA_WINDOW_UPLOAD
