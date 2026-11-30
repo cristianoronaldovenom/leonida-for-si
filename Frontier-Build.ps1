@@ -55,17 +55,27 @@ $triple = 'x86_64-pc-windows-msvc'
 $toolchain = $version + '-' + $triple
 $overlay = Join-Path $root 'frontier-patches/shader-cache-prefix.patch'
 if (-not (Test-Path -LiteralPath $overlay -PathType Leaf)) { throw 'Missing Frontier engine overlay.' }
-$overlayHash = (Get-FileHash -LiteralPath $overlay -Algorithm SHA256).Hash
 $lintPatch = Join-Path $root 'frontier-patches/upstream-lint-fixes.patch'
-$lintPatchHash = (Get-FileHash -LiteralPath $lintPatch -Algorithm SHA256).Hash
 $worktree = Join-Path $target ('source-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $target | Out-Null
 Invoke-Checked $git @('-C', $source, 'worktree', 'add', '--detach', $worktree, $pin)
 try {
-    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $overlay)
-    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $overlay)
-    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $lintPatch)
-    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $lintPatch)
+    # Git for Windows can check patches out with CRLF. Apply canonical LF bytes.
+    $patchDirectory = Join-Path $target ('patches-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $patchDirectory | Out-Null
+    $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
+    $lf = [string][char]10
+    $crlf = [string][char]13 + $lf
+    $normalizedOverlay = Join-Path $patchDirectory 'shader-cache-prefix.patch'
+    $normalizedLint = Join-Path $patchDirectory 'upstream-lint-fixes.patch'
+    [IO.File]::WriteAllText($normalizedOverlay, [IO.File]::ReadAllText($overlay).Replace($crlf, $lf), $utf8)
+    [IO.File]::WriteAllText($normalizedLint, [IO.File]::ReadAllText($lintPatch).Replace($crlf, $lf), $utf8)
+    $overlayHash = (Get-FileHash -LiteralPath $normalizedOverlay -Algorithm SHA256).Hash
+    $lintPatchHash = (Get-FileHash -LiteralPath $normalizedLint -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedOverlay)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedOverlay)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedLint)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedLint)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -102,5 +112,11 @@ try {
     Write-Host ('Built: ' + $exe)
     } finally { Pop-Location }
 } finally {
-    Invoke-Checked $git @('-C', $source, 'worktree', 'remove', '--force', $worktree)
+    try {
+        Invoke-Checked $git @('-C', $source, 'worktree', 'remove', '--force', $worktree)
+    } finally {
+        if ($null -ne (Get-Variable patchDirectory -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $patchDirectory)) {
+            Remove-Item -LiteralPath $patchDirectory -Recurse -Force
+        }
+    }
 }

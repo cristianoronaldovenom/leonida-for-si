@@ -43,3 +43,5 @@ The shader-cache overlay prehashes the invariant translator settings once and cl
 `./Frontier-GpuProbe.ps1` runs the upstream device/upscaler probe with synthetic textures; add `-Present` for its optional presentation probe. The required vendor SDK must already be set up according to upstream. Inspect its report; no GPU capability is inferred from a successful exit alone.
 
 `python frontier-frame-metrics.py capture.csv` summarizes the upstream frame CSV (`frame,elapsed_ms,frame_ms,draws`); defaults exclude the first ten seconds and frames below 500 draws, requiring 120 valid samples. It reports base presents, 1% lows and frame-time percentiles, not generated display FPS. Compare the same workload and settings, separately cold/warm, with at least three runs. No title files or captured content should be committed.
+
+Windows CI run 46526837754 passed the synthetic frame metrics self-test but failed at the first Git patch application. The wrapper now enforces LF for patch files and normalizes them to LF before checking or applying; the receipt hashes the normalized bytes. A new CI run is required to verify this fix.
