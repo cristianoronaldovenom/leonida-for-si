@@ -137,6 +137,12 @@ try {
     $executionHash = (Get-FileHash -LiteralPath $normalizedExecution -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedExecution)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedExecution)
+    $testPatch = Join-Path $root 'frontier-patches/upstream-test-inventory.patch'
+    $normalizedTests = Join-Path $patchDirectory 'upstream-test-inventory.patch'
+    [IO.File]::WriteAllText($normalizedTests, [IO.File]::ReadAllText($testPatch).Replace($crlf, $lf), $utf8)
+    $testHash = (Get-FileHash -LiteralPath $normalizedTests -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedTests)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedTests)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -176,6 +182,7 @@ try {
         v2GraphPatchSha256 = $graphPatchHash
         v2GraphSourceSha256 = $graphSourceHash
         nativeExecutionPatchSha256 = $executionHash
+        upstreamTestInventoryPatchSha256 = $testHash
         toolchain = $toolchain
         binarySha256 = $binaryHash
         workspaceValidationPassed = [bool]($Validate -or $ValidateOnly)
