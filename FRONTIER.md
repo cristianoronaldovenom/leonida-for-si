@@ -87,3 +87,7 @@ Real buffer COPY-to-DIRECT transfers reserve their entire bounce capacity before
 ## Validation inventory repair
 
 Run 46531192242 compiled the Windows release and passed CLI smoke; strict validation reached victory-gpu tests (1141 passed, 2 failed, 66 ignored). The failing coverage inventory omitted BEGIN_QUERY and END_QUERY from its work classifications, while the shader-switch inventory referenced four removed differential-fuzzer controls (no oracle source file remains in the pinned tree). Update those inventories without weakening the exhaustive classification or key coverage assertions. These are test maintenance changes, not a runtime speedup; a fresh complete CI run must verify the result.
+
+## Scratch allocator and barrier hot path
+
+The live scratch allocator uses atomic shared-budget admission across its upload and shared pools, including early retirement. Pressure trimming uses the existing linear prefix algorithm; window trimming compacts once while preserving first-fit eviction semantics. OOM retry now frees both scratch pools, not just the upload pool. Barrier deduplication uses hash membership while preserving first-seen emission order and all real resource barriers. Oversized scratch alignment and pool arithmetic reject overflow. Added synthetic tests for trim parity and concurrent budget admission. Performance improvements are algorithmic, not measured gameplay gains.

@@ -143,6 +143,12 @@ try {
     $testHash = (Get-FileHash -LiteralPath $normalizedTests -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedTests)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedTests)
+    $allocatorPatch = Join-Path $root 'frontier-patches/scratch-and-barrier-efficiency.patch'
+    $normalizedAllocator = Join-Path $patchDirectory 'scratch-and-barrier-efficiency.patch'
+    [IO.File]::WriteAllText($normalizedAllocator, [IO.File]::ReadAllText($allocatorPatch).Replace($crlf, $lf), $utf8)
+    $allocatorHash = (Get-FileHash -LiteralPath $normalizedAllocator -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedAllocator)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedAllocator)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -183,6 +189,7 @@ try {
         v2GraphSourceSha256 = $graphSourceHash
         nativeExecutionPatchSha256 = $executionHash
         upstreamTestInventoryPatchSha256 = $testHash
+        scratchBarrierPatchSha256 = $allocatorHash
         toolchain = $toolchain
         binarySha256 = $binaryHash
         workspaceValidationPassed = [bool]($Validate -or $ValidateOnly)
