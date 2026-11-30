@@ -53,8 +53,18 @@ if ($null -eq $channel) { throw 'Cannot read pinned Rust toolchain version.' }
 $version = $channel.Matches[0].Groups[1].Value
 $triple = 'x86_64-pc-windows-msvc'
 $toolchain = $version + '-' + $triple
-Push-Location -LiteralPath $source
+$overlay = Join-Path $root 'frontier-patches/shader-cache-prefix.patch'
+if (-not (Test-Path -LiteralPath $overlay -PathType Leaf)) { throw 'Missing Frontier engine overlay.' }
+$overlayHash = (Get-FileHash -LiteralPath $overlay -Algorithm SHA256).Hash
+$worktree = Join-Path $target ('source-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $target | Out-Null
+Invoke-Checked $git @('-C', $source, 'worktree', 'add', '--detach', $worktree, $pin)
 try {
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $overlay)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $overlay)
+    Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
+    Push-Location -LiteralPath $worktree
+    try {
     if ($Initialize) {
         Invoke-Checked $rustup @('toolchain','install',$toolchain,'--profile','minimal','--component','clippy','--component','rustfmt')
     }
@@ -75,6 +85,7 @@ try {
     }
     $receipt = [ordered]@{
         upstreamCommit = $pin
+        engineOverlaySha256 = $overlayHash
         toolchain = $toolchain
         binarySha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
         workspaceValidationPassed = [bool]$Validate
@@ -84,4 +95,7 @@ try {
     }
     $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $target 'build-receipt.json') -Encoding UTF8
     Write-Host ('Built: ' + $exe)
-} finally { Pop-Location }
+    } finally { Pop-Location }
+} finally {
+    Invoke-Checked $git @('-C', $source, 'worktree', 'remove', '--force', $worktree)
+}

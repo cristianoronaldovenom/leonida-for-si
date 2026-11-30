@@ -1,6 +1,6 @@
 # Frontier — build and qualification
 
-Frontier is a build-and-validation layer for the pinned VIctory-NVIDIA source, not an independent renderer fork. It makes no title compatibility or FPS claims. All test steps use source or synthetic fixtures only.
+Frontier is a build-and-validation layer for the pinned VIctory-NVIDIA source, with one native shader-cache hot-path overlay. It makes no title compatibility or FPS claims. All test steps use source or synthetic fixtures only.
 
 ## Requirements
 
@@ -13,7 +13,7 @@ From a Git checkout of this branch, in x64 PowerShell:
 
     .\Frontier-Build.ps1 -Initialize -Validate
 
-Initialize fetches the pinned upstream Git submodule only if missing and installs the exact Rust toolchain from its manifest. Validate runs both upstream Clippy gates and the workspace test suite. All Cargo operations are locked to the upstream Cargo.lock. The script refuses modified or mismatched upstream checkouts.
+Initialize fetches the pinned upstream Git submodule only if missing and installs the exact Rust toolchain from its manifest. Validate runs both upstream Clippy gates and the workspace test suite. All Cargo operations are locked to the upstream Cargo.lock. The script refuses modified or mismatched upstream checkouts and applies the reviewed native shader-cache patch to an isolated temporary Git worktree. The build receipt includes the patch SHA-256; the pinned upstream stays clean.
 
 An optional synthetic device test, on a real Windows GPU, is:
 
@@ -34,4 +34,12 @@ CI runs on Windows and publishes a receipt if all build/test gates pass. GitHub-
 2. Hardware: synthetic GPU smoke on each actual PC, then vendor-specific driver and shader model verification.
 3. Runtime: separately measure application stability, frame time and VRAM on authorized software only. No title artifacts or derived game data are committed.
 
-The parent repository retains the historical patches for review; they are not used by the Frontier build. Upstream GPL-3.0-or-later licensing applies to the native code and built executable.
+The parent repository retains the historical patches for review; they are not used by the Frontier build. The only active engine change is frontier-patches/shader-cache-prefix.patch. Upstream GPL-3.0-or-later licensing applies to the native code and built executable.
+
+## Performance and hardware integration
+
+The shader-cache overlay prehashes the invariant translator settings once and clones the incremental BLAKE3 state per lookup. The per-GPU and live settings are still appended in their original order; the hash algorithm and cache keys are unchanged. A synthetic Rust regression test covers block and chunk boundaries. This targets CPU overhead during shader cache lookup, not draw throughput; any FPS change must be measured.
+
+`./Frontier-GpuProbe.ps1` runs the upstream device/upscaler probe with synthetic textures; add `-Present` for its optional presentation probe. The required vendor SDK must already be set up according to upstream. Inspect its report; no GPU capability is inferred from a successful exit alone.
+
+`python frontier-frame-metrics.py capture.csv` summarizes the upstream frame CSV (`frame,elapsed_ms,frame_ms,draws`); defaults exclude the first ten seconds and frames below 500 draws, requiring 120 valid samples. It reports base presents, 1% lows and frame-time percentiles, not generated display FPS. Compare the same workload and settings, separately cold/warm, with at least three runs. No title files or captured content should be committed.

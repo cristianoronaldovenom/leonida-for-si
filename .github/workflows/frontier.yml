@@ -19,6 +19,8 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
+      - name: Test frame metrics on synthetic data
+        run: python frontier-frame-metrics.py --self-test
       - name: Build and validate pinned native workspace
         shell: pwsh
         run: ./Frontier-Build.ps1 -Initialize -Validate
@@ -26,7 +28,7 @@ jobs:
         shell: pwsh
         run: |
           $r = Get-Content -Raw frontier-build/build-receipt.json | ConvertFrom-Json
-          if (-not $r.workspaceValidationPassed -or -not $r.cliSmokePassed) { throw 'Validation incomplete' }
+          if (-not $r.engineOverlaySha256 -or -not $r.workspaceValidationPassed -or -not $r.cliSmokePassed) { throw 'Validation incomplete' }
           $actual = (Get-FileHash frontier-build/x86_64-pc-windows-msvc/release/victory.exe -Algorithm SHA256).Hash
           if ($r.binarySha256 -ne $actual) { throw 'Release binary hash mismatch' }
       - name: Upload build receipt
