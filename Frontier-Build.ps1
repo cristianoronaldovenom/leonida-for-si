@@ -247,6 +247,12 @@ try {
     $adaptiveBudgetHash = (Get-FileHash -LiteralPath $normalizedAdaptiveBudget -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedAdaptiveBudget)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedAdaptiveBudget)
+    $pipelineTimingPatch = Join-Path $root 'frontier-patches/pipeline-timing-view.patch'
+    $normalizedPipelineTiming = Join-Path $patchDirectory 'pipeline-timing-view.patch'
+    [IO.File]::WriteAllText($normalizedPipelineTiming, [IO.File]::ReadAllText($pipelineTimingPatch).Replace($crlf, $lf), $utf8)
+    $pipelineTimingHash = (Get-FileHash -LiteralPath $normalizedPipelineTiming -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedPipelineTiming)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedPipelineTiming)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -302,6 +308,7 @@ try {
         rangeLockPatchSha256 = $rangeHash
         mappingUnionPatchSha256 = $mappingUnionHash
         adaptiveDeviceMemoryPatchSha256 = $adaptiveBudgetHash
+        pipelineTimingPatchSha256 = $pipelineTimingHash
         nativeQueueExampleSha256 = $queueExampleHash
         warpQueueQualificationPassed = [bool]($Validate -or $ValidateOnly)
         defaultAdapterQueueQualificationPassed = [bool]$GpuSmoke
