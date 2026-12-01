@@ -217,6 +217,12 @@ try {
     $retireHash = (Get-FileHash -LiteralPath $normalizedRetire -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedRetire)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedRetire)
+    $fastSubmitPatch = Join-Path $root 'frontier-patches/ready-submit-and-mapping-preflight.patch'
+    $normalizedFastSubmit = Join-Path $patchDirectory 'ready-submit-and-mapping-preflight.patch'
+    [IO.File]::WriteAllText($normalizedFastSubmit, [IO.File]::ReadAllText($fastSubmitPatch).Replace($crlf, $lf), $utf8)
+    $fastSubmitHash = (Get-FileHash -LiteralPath $normalizedFastSubmit -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedFastSubmit)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedFastSubmit)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -267,6 +273,7 @@ try {
         nativeQueueModuleSha256 = $queueModuleHash
         syntheticMetadataSourceSha256 = $syntheticMetadataSourceHash
         uavRetirementPatchSha256 = $retireHash
+        fastSubmitAndMappingPatchSha256 = $fastSubmitHash
         nativeQueueExampleSha256 = $queueExampleHash
         warpQueueQualificationPassed = [bool]($Validate -or $ValidateOnly)
         defaultAdapterQueueQualificationPassed = [bool]$GpuSmoke

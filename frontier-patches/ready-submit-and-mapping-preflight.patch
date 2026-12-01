@@ -1,0 +1,166 @@
+diff --git a/crates/victory-gpu/src/queue/behind.rs b/crates/victory-gpu/src/queue/behind.rs
+--- a/crates/victory-gpu/src/queue/behind.rs
++++ b/crates/victory-gpu/src/queue/behind.rs
+@@ -357,10 +357,34 @@
+         Some(present)
+     }
+ 
+-    /// Does one entry: the oldest that is the first of its queue and free to
+-    /// run. Whether there was one. Only one thread calls this.
+-    fn step(&self, limit: u64) -> Result<(), Reason> {
+-        // Each queue's first entry, oldest first.
++    // The sole consumer removes the oldest item; producers only append.
++    fn pop_oldest(state: &mut State<W>) -> Entry<W> {
++        let entry = state.items.pop_front().expect("oldest submission still present");
++        state.stuck = None;
++        state.running = Some(entry.queue);
++        entry
++    }
++
++    /// Select a ready entry. The common path neither allocates a heads
++    /// vector nor walks the backlog: the oldest ready entry always wins.
++    fn select(&self, limit: u64) -> Result<(Entry<W>, bool), Reason> {
++        let oldest_ask = {
++            let mut state = self.lock();
++            let Some(first) = state.items.front().filter(|e| e.number < limit) else {
++                return Err(Reason::Unknown);
++            };
++            match first.what.ask() {
++                None => return Ok((Self::pop_oldest(&mut state), false)),
++                Some(ask) => ask,
++            }
++        };
++        // A readiness check may touch external state. Never hold the lane
++        // mutex while doing it. Only this consumer can remove the head.
++        if W::met(&oldest_ask) {
++            return Ok((Self::pop_oldest(&mut self.lock()), false));
++        }
++        // A blocked head needs the original cross-queue search and
++        // present/force policy. Each queue's first entry, oldest first.
+         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
+         // Whether one of them stands for others not known yet.
+         let mut folded = false;
+@@ -413,9 +437,9 @@
+                 }
+             }
+         };
+-        let mut entry = {
+-            let mut state = self.lock();
+-            let Some(at) = state.items.iter().position(|e| e.number == number) else {
++        let entry = {
++            let mut state = self.lock();
++            let Some(at) = state.items.iter().position(|e| e.number == number) else {
+                 return Err(Reason::Unknown);
+             };
+             let Some(entry) = state.items.remove(at) else {
+@@ -423,9 +447,15 @@
+             };
+             state.stuck = None;
+             state.running = Some(entry.queue);
+-            entry
+-        };
+-        let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
++            entry
++        };
++        Ok((entry, forced))
++    }
++
++    /// Does one entry, keeping all original unfolding and batching rules.
++    fn step(&self, limit: u64) -> Result<(), Reason> {
++        let (mut entry, forced) = self.select(limit)?;
++        let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
+         // The highest mark of what it is made of (`crate::heap_marks`).
+         let mut mark = entry.mark;
+         if entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
+@@ -451,7 +481,7 @@
+         while runs > 0 && !forced {
+             let next = {
+                 let mut state = self.lock();
+-                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
++                let at = state.items.iter().take_while(|e| e.number < limit).position(|e| e.queue == entry.queue);
+                 at.and_then(|at| Some((at, state.items.remove(at)?)))
+             };
+             let Some((at, next)) = next else {
+@@ -1079,8 +1109,9 @@
+ 
+     impl Work for T {
+         type Ask = (usize, u64);
+-        fn ask(&self) -> Option<(usize, u64)> {
+-            match self {
++        fn ask(&self) -> Option<(usize, u64)> {
++            ASKS_HERE.with(|count| count.set(count.get() + 1));
++            match self {
+                 &T::Wait(fence, value) | &T::Folded(fence, value, _) => Some((fence, value)),
+                 _ => None,
+             }
+@@ -1166,7 +1197,8 @@
+     }
+ 
+     thread_local! {
+-        static FORCED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++        static FORCED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++        static ASKS_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+         /// What [`Work::mark_now`] and [`Work::mark_later`] give in a test.
+         static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+@@ -1234,7 +1266,38 @@
+     }
+ 
+     #[test]
+-    fn a_delayed_fence_reports_its_head_until_the_producer_finishes() {
++    fn ready_head_selection_does_not_scan_a_large_backlog() {
++        let lane = Lane::new();
++        let log: Log = Default::default();
++        // Distinct queues make the old head-building scan visit every job.
++        for queue in 0..1024 {
++            lane.push(queue, [T::Present("p", log.clone())]);
++        }
++        ASKS_HERE.set(0);
++        assert!(lane.step(1024).is_ok());
++        assert!(ASKS_HERE.get() <= 3, "ready-head selection scanned other queues");
++        assert_eq!(lane.lock().items.len(), 1023);
++        assert_eq!(*log.lock().unwrap(), ["p"]);
++    }
++
++    #[test]
++    fn ready_fence_head_preserves_snapshot_boundary() {
++        let lane = Lane::new();
++        let f = fence();
++        let log: Log = Default::default();
++        lane.push(1, [T::Wait(f, 1)]);
++        lane.push(2, [T::Run("after limit", log.clone())]);
++        crate::fence::set(f as This, 1);
++        assert!(lane.step(1).is_ok());
++        assert!(lane.step(1).is_err());
++        assert!(log.lock().unwrap().is_empty());
++        look(&lane);
++        assert_eq!(*log.lock().unwrap(), ["after limit"]);
++        MARKS.take();
++    }
++
++    #[test]
++    fn a_delayed_fence_reports_its_head_until_the_producer_finishes() {
+         let lane = Lane::new();
+         let f = fence();
+         let log: Log = Default::default();
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -2633,10 +2633,13 @@
+     // it. A page an earlier range of the call maps (or unmaps) counts as it
+     // will be then.
+     {
+-        let _busy = Busy::begin();
+-        let _changing = victory_gpu::title_memory_remapping();
+-        let physical = physical();
+-        if let Some(from) = missing_source(pages, |page| physical.slice_at(page).is_some()) {
++        let _busy = Busy::begin();
++        // This pass reads only Physical's mapping metadata, never bytes
++        // at the mapped addresses, and does not change any mappings.
++        // The Physical mutex already stabilizes that metadata. Avoid a
++        // whole-address-space remap lock that stalls unrelated refreshes.
++        let physical = physical();
++        if let Some(from) = missing_source(pages, |page| physical.slice_at(page).is_some()) {
+             tracing::warn!(from = format_args!("{from:#x}"), "a page-mapping copy from a page that is not mapped: nothing changed");
+             return false;
+         }
