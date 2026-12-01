@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <utility>
+#include <unordered_set>
 
 namespace frontier::native {
 using Microsoft::WRL::ComPtr;
@@ -74,29 +75,58 @@ struct Lane {
 };
 
 // Single-owner native executor. Callers declare ALL hazards (including
-// aliases) and keep referenced GPU resources/descriptors alive until their
-// tickets retire. Recording callbacks own resource-state transitions;
-// this class owns command allocator/list and queue/fence lifetimes.
+// aliases). Registered resources are strongly retained until all native
+// fences retire; callers retain other referenced objects (PSOs, descriptor
+// heaps, root signatures) until their tickets retire. Recording callbacks
+// own resource-state transitions.
 class Executor {
     std::array<Lane,queues> lanes_;
     Event event_;
     Scheduler scheduler_;
+    ComPtr<ID3D12Device> device_;
+    std::unordered_map<uint64_t,ComPtr<ID3D12Resource>> owned_;
+    std::unordered_set<ID3D12Resource*> identities_;
     uint64_t gpu_waits_=0, slot_waits_=0;
 public:
     explicit Executor(ID3D12Device* device, uint64_t budget)
-        : scheduler_({slots,slots,slots},budget) {
+        : scheduler_({slots,slots,slots},budget),device_(device) {
         for(unsigned q=0;q<queues;++q) lanes_[q].init(device,types[q]);
     }
     Executor(const Executor&)=delete;
     Executor& operator=(const Executor&)=delete;
     // Normal destruction cannot release outstanding native command lists.
     ~Executor() { drain(); }
-    std::optional<Resource> register_resource(uint64_t id,uint64_t bytes) {
-        return scheduler_.register_resource(id,bytes);
+    std::optional<Resource> register_resource(uint64_t id,ID3D12Resource* object) {
+        if(!id||!object||owned_.contains(id)||identities_.contains(object)) return {};
+        // Driver allocation size, rather than logical buffer width.
+        // This is a total registered-resource budget, not DXGI residency.
+        ComPtr<ID3D12Device> owner;
+        if(FAILED(object->GetDevice(IID_PPV_ARGS(&owner)))||owner.Get()!=device_.Get()) return {};
+        const auto desc=object->GetDesc();
+        const auto allocation=device_->GetResourceAllocationInfo(0,1,&desc);
+        if(!allocation.SizeInBytes||allocation.SizeInBytes==UINT64_MAX) return {};
+        owned_.emplace(id,ComPtr<ID3D12Resource>(object));
+        try {
+            identities_.insert(object);
+            auto handle=scheduler_.register_resource(id,allocation.SizeInBytes);
+            if(handle) return handle;
+        } catch(...) {
+            identities_.erase(object);
+            owned_.erase(id);
+            throw;
+        }
+        identities_.erase(object);
+        owned_.erase(id);
+        return {};
     }
     bool retire(Resource resource) {
         observe();
-        return scheduler_.retire(resource);
+        if(!scheduler_.retire(resource)) return false;
+        auto it=owned_.find(resource.id);
+        if(it==owned_.end()) std::exit(1);
+        identities_.erase(it->second.Get());
+        owned_.erase(it);
+        return true;
     }
     uint64_t bytes() const { return scheduler_.bytes(); }
     uint64_t gpu_waits() const { return gpu_waits_; }

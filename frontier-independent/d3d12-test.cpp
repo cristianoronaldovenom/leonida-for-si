@@ -43,7 +43,7 @@ uint32_t pattern(unsigned round,unsigned word) {
 }
 struct Slot {
     ComPtr<ID3D12Resource> upload, input, output, readback;
-    Resource input_id{}, output_id{};
+    Resource upload_id{},input_id{},output_id{},readback_id{};
     unsigned round=0;
     std::optional<Ticket> readback_ticket;
 };
@@ -56,7 +56,7 @@ int main(int argc,char** argv) {
     if(!hardware) check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)),"WARP");
     ComPtr<ID3D12Device> device;
     check(D3D12CreateDevice(warp.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&device)),"device");
-    Executor executor(device.Get(),slots*2*bytes);
+    Executor executor(device.Get(),16ull<<20);
     std::array<Slot,slots> resources;
     for(unsigned i=0;i<slots;++i) {
         auto& s=resources[i];
@@ -64,9 +64,13 @@ int main(int argc,char** argv) {
         s.input=buffer(device.Get(),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_COMMON);
         s.output=buffer(device.Get(),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
         s.readback=buffer(device.Get(),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_COPY_DEST);
-        s.input_id=executor.register_resource(2*i+1,bytes).value();
-        s.output_id=executor.register_resource(2*i+2,bytes).value();
+        s.upload_id=executor.register_resource(4*i+1,s.upload.Get()).value();
+        s.input_id=executor.register_resource(4*i+2,s.input.Get()).value();
+        s.output_id=executor.register_resource(4*i+3,s.output.Get()).value();
+        s.readback_id=executor.register_resource(4*i+4,s.readback.Get()).value();
+        if(executor.register_resource(100+i,s.input.Get())) return 1;
     }
+    if(executor.bytes()<slots*4*bytes) return 1;
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
     params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -124,7 +128,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         for(unsigned k=0;k<words;++k) data[k]=pattern(round,k);
         D3D12_RANGE written{0,static_cast<SIZE_T>(bytes)};
         s.upload->Unmap(0,&written); s.round=round;
-        submit(Queue::copy,{{s.input_id,Access::write}},[&](auto* copy) {
+        submit(Queue::copy,{{s.upload_id,Access::read},{s.input_id,Access::write}},[&](auto* copy) {
             transition(copy,s.input.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
             copy->CopyBufferRegion(s.input.Get(),0,s.upload.Get(),0,bytes);
             transition(copy,s.input.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON);
@@ -139,7 +143,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         transition(compute,s.output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
         transition(compute,s.input.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
         });
-        s.readback_ticket=submit(Queue::direct,{{s.output_id,Access::read}},[&](auto* direct) {
+        s.readback_ticket=submit(Queue::direct,{{s.output_id,Access::read},{s.readback_id,Access::write}},[&](auto* direct) {
         transition(direct,s.output.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
         direct->CopyBufferRegion(s.readback.Get(),0,s.output.Get(),0,bytes);
         transition(direct,s.output.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
@@ -148,7 +152,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     executor.drain();
     for(auto& s:resources) {
         verify(s);
-        if(!executor.retire(s.input_id)||!executor.retire(s.output_id)) return 1;
+        if(!executor.retire(s.upload_id)||!executor.retire(s.input_id)||
+           !executor.retire(s.output_id)||!executor.retire(s.readback_id)) return 1;
     }
     if(executor.bytes()!=0) return 1;
     check(device->GetDeviceRemovedReason(),"device status");
