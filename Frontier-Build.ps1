@@ -179,6 +179,38 @@ try {
     $backPoolHash = (Get-FileHash -LiteralPath $normalizedBackPool -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedBackPool)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedBackPool)
+    # Replace the upstream title-derived fixture, not the asset policy.
+    # Do not copy its embedded bytes into this repository or into a diff file.
+    $nativeFile = Join-Path $worktree 'crates/victory-shader/src/native.rs'
+    $nativeText = [IO.File]::ReadAllText($nativeFile).Replace($crlf, $lf)
+    $fixturePattern = '(?ms)^    /// One the title handed over[^\n]*\n    #\[test\]\n    fn loose_metadata_reads_version_0x403\(\) \{\n.*?^    \}\n'
+    $fixtureRegex = [regex]::new($fixturePattern)
+    if ($fixtureRegex.Matches($nativeText).Count -ne 1) { throw 'Expected exactly one upstream metadata fixture.' }
+    $syntheticFixture = @'
+    /// Synthetic metadata: independently constructed from the documented record schema.
+    #[test]
+    fn loose_metadata_reads_version_0x403() {
+        let mut meta = vec![0u8; FSPX_RECORDS];
+        meta[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        meta[8..12].copy_from_slice(&16u32.to_le_bytes());
+        meta[20..24].copy_from_slice(&[0x40, 0, 4, 0]);
+        for kind in [1u8, 0, 3, 2] {
+            meta.extend(record(0x41, kind, 3, u32::from(kind) * 4, u32::from(kind), 4, kind, kind));
+        }
+        meta.extend(record(0x43, 0, 0, 0, 0, 0, 0, 0));
+        let size = (meta.len() - 0x14) as u32;
+        meta[4..8].copy_from_slice(&size.to_le_bytes());
+        let m = loose_metadata(&meta).unwrap();
+        assert_eq!((m.version, m.code_dwords, m.used.len()), (0x403, 16, 4));
+        assert_eq!(m.used.iter().map(|u| u.kind).collect::<Vec<_>>(),
+            [ResourceType::Sampler, ResourceType::Srv, ResourceType::Uav, ResourceType::Cbv]);
+        meta.push(0);
+        assert!(loose_metadata(&meta).is_err());
+    }
+'@
+    $nativeText = $fixtureRegex.Replace($nativeText, $syntheticFixture.Replace($crlf, $lf) + $lf, 1)
+    [IO.File]::WriteAllText($nativeFile, $nativeText, $utf8)
+    $syntheticMetadataSourceHash = (Get-FileHash -LiteralPath $nativeFile -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -227,6 +259,7 @@ try {
         nativeQueuePatchSha256 = $queuesPatchHash
         backingListPoolPatchSha256 = $backPoolHash
         nativeQueueModuleSha256 = $queueModuleHash
+        syntheticMetadataSourceSha256 = $syntheticMetadataSourceHash
         nativeQueueExampleSha256 = $queueExampleHash
         warpQueueQualificationPassed = [bool]($Validate -or $ValidateOnly)
         defaultAdapterQueueQualificationPassed = [bool]$GpuSmoke

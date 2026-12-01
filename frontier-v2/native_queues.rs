@@ -10,7 +10,8 @@ use windows::core::{Interface, Owned, s};
 
 const WORDS: usize = 16384;
 const BYTES: u64 = (WORDS * size_of::<u32>()) as u64;
-const ROUNDS: u64 = 16;
+const ROUNDS: u64 = 64;
+const WINDOW: usize = 4;
 const SOURCE: &str = r#"
 #define RS "UAV(u0), RootConstants(num32BitConstants=1, b0)"
 RWByteAddressBuffer values : register(u0);
@@ -24,21 +25,17 @@ void main(uint3 id : SV_DispatchThreadID) {
 "#;
 
 struct Lane {
-    queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
-    fence: ID3D12Fence,
 }
 impl Lane {
     fn new(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> windows::core::Result<Self> {
         // SAFETY: all objects are of the same device, with matching queue/list types.
         unsafe {
-            let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() })?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
             list.Close()?;
-            let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-            Ok(Self { queue, allocator, list, fence })
+            Ok(Self { allocator, list })
         }
     }
     fn reset(&self) -> windows::core::Result<()> {
@@ -48,6 +45,79 @@ impl Lane {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)
         }
+    }
+}
+
+// Each queue has one timeline. A slot owns all command allocators and
+// memory it references; reusing it requires the final DIRECT fence.
+struct Timeline {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+}
+impl Timeline {
+    fn new(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> windows::core::Result<Self> {
+        // SAFETY: isolated device and matching queue type.
+        unsafe {
+            Ok(Self {
+                queue: device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() })?,
+                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+            })
+        }
+    }
+}
+
+struct Slot {
+    copy: Lane,
+    compute: Lane,
+    direct: Lane,
+    upload: ID3D12Resource,
+    data: ID3D12Resource,
+    readback: ID3D12Resource,
+    round: u64,
+    salt: u32,
+}
+impl Slot {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        Ok(Self {
+            copy: Lane::new(device, D3D12_COMMAND_LIST_TYPE_COPY)?,
+            compute: Lane::new(device, D3D12_COMMAND_LIST_TYPE_COMPUTE)?,
+            direct: Lane::new(device, D3D12_COMMAND_LIST_TYPE_DIRECT)?,
+            upload: buffer(device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?,
+            data: buffer(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)?,
+            readback: buffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?,
+            round: 0,
+            salt: 0,
+        })
+    }
+    fn retire(&mut self, lanes: [&Timeline; 3], event: windows::Win32::Foundation::HANDLE) {
+        let round = self.round;
+        if round == 0 { return; }
+        // SAFETY: exclusive slot, event and timelines outlive every submission.
+        unsafe {
+            let direct = lanes[2];
+            submitted(direct.fence.SetEventOnCompletion(round, event), "DIRECT event");
+            let status = WaitForSingleObject(event, 30_000);
+            if status != WAIT_OBJECT_0 || lanes.iter().any(|lane| {
+                let value = lane.fence.GetCompletedValue();
+                value == u64::MAX || value < round
+            }) {
+                eprintln!("frontier queue qualification: round {round} did not complete: {status:?}");
+                std::process::exit(1);
+            }
+            let mut ptr = std::ptr::null_mut();
+            submitted(self.readback.Map(0, None, Some(&mut ptr)), "readback map");
+            let actual = std::slice::from_raw_parts(ptr.cast::<u32>(), WORDS);
+            let mismatch = actual.iter().enumerate().find_map(|(i, &v)| {
+                let expected = (input(round, i) ^ self.salt).wrapping_mul(1664525).wrapping_add(1013904223);
+                (v != expected).then_some((i, v, expected))
+            });
+            self.readback.Unmap(0, None);
+            if let Some((i, got, expected)) = mismatch {
+                eprintln!("round {round}, word {i}: {got:#x} != {expected:#x}");
+                std::process::exit(1);
+            }
+        }
+        self.round = 0;
     }
 }
 
@@ -105,13 +175,12 @@ pub fn frontier_queue_smoke(warp: bool) -> anyhow::Result<usize> {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         }
         let device = device.ok_or_else(|| anyhow::anyhow!("no D3D12 device"))?;
-        let copy = Lane::new(&device, D3D12_COMMAND_LIST_TYPE_COPY)?;
-        let compute = Lane::new(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
-        let direct = Lane::new(&device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let copy_t = Timeline::new(&device, D3D12_COMMAND_LIST_TYPE_COPY)?;
+        let compute_t = Timeline::new(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+        let direct_t = Timeline::new(&device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let lanes = [&copy_t, &compute_t, &direct_t];
         let event = Owned::new(CreateEventW(None, false, false, None)?);
-        let upload = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-        let data = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)?;
-        let readback = buffer(&device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let mut slots = (0..WINDOW).map(|_| Slot::new(&device)).collect::<windows::core::Result<Vec<_>>>()?;
         let code = crate::host::compile(SOURCE, s!("main"), s!("cs_5_1"))?;
         let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
         let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -119,62 +188,54 @@ pub fn frontier_queue_smoke(warp: bool) -> anyhow::Result<usize> {
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
             ..Default::default()
         })?;
+        let started = std::time::Instant::now();
         for round in 1..=ROUNDS {
+            let slot = &mut slots[(round as usize - 1) % WINDOW];
+            slot.retire(lanes, *event);
+            let (copy, compute, direct) = (&slot.copy, &slot.compute, &slot.direct);
+            let (upload, data, readback) = (&slot.upload, &slot.data, &slot.readback);
             let salt = 0x9e37_79b9u32.wrapping_mul(round as u32);
+            // Other slots may be live. No fallible early return after the
+            // first submission: failures terminate this isolated process.
+            slot.salt = salt;
             let mut ptr = std::ptr::null_mut();
-            upload.Map(0, None, Some(&mut ptr))?;
+            submitted(upload.Map(0, None, Some(&mut ptr)), "upload map");
             let words = std::slice::from_raw_parts_mut(ptr.cast::<u32>(), WORDS);
             for (i, word) in words.iter_mut().enumerate() { *word = input(round, i); }
             upload.Unmap(0, None);
             // COPY buffers decay to COMMON at the ExecuteCommandLists boundary.
-            copy.reset()?;
-            copy.list.CopyBufferRegion(&data, 0, &upload, 0, BYTES);
-            copy.list.Close()?;
-            compute.reset()?;
-            compute.list.ResourceBarrier(&[crate::host::transition(&data, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            submitted(copy.reset(), "copy reset");
+            copy.list.CopyBufferRegion(data, 0, upload, 0, BYTES);
+            submitted(copy.list.Close(), "copy close");
+            submitted(compute.reset(), "compute reset");
+            compute.list.ResourceBarrier(&[crate::host::transition(data, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             compute.list.SetComputeRootSignature(&root);
             compute.list.SetPipelineState(&pso);
             compute.list.SetComputeRootUnorderedAccessView(0, data.GetGPUVirtualAddress());
             compute.list.SetComputeRoot32BitConstant(1, salt, 0);
             compute.list.Dispatch((WORDS / 64) as u32, 1, 1);
-            compute.list.ResourceBarrier(&[crate::host::transition(&data, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
-            compute.list.Close()?;
-            direct.reset()?;
-            direct.list.ResourceBarrier(&[crate::host::transition(&data, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            direct.list.CopyBufferRegion(&readback, 0, &data, 0, BYTES);
-            direct.list.ResourceBarrier(&[crate::host::transition(&data, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
-            direct.list.Close()?;
-            let a = copy.list.cast::<ID3D12CommandList>()?;
-            let b = compute.list.cast::<ID3D12CommandList>()?;
-            let c = direct.list.cast::<ID3D12CommandList>()?;
-            copy.queue.ExecuteCommandLists(&[Some(a)]);
-            submitted(copy.queue.Signal(&copy.fence, round), "COPY signal");
-            submitted(compute.queue.Wait(&copy.fence, round), "COMPUTE waits COPY");
-            compute.queue.ExecuteCommandLists(&[Some(b)]);
-            submitted(compute.queue.Signal(&compute.fence, round), "COMPUTE signal");
-            submitted(direct.queue.Wait(&compute.fence, round), "DIRECT waits COMPUTE");
-            direct.queue.ExecuteCommandLists(&[Some(c)]);
-            submitted(direct.queue.Signal(&direct.fence, round), "DIRECT signal");
-            submitted(direct.fence.SetEventOnCompletion(round, *event), "DIRECT event");
-            let status = WaitForSingleObject(*event, 30_000);
-            if status != WAIT_OBJECT_0 || [copy.fence.GetCompletedValue(), compute.fence.GetCompletedValue(), direct.fence.GetCompletedValue()]
-                .into_iter().any(|v| v == u64::MAX || v < round)
-            {
-                eprintln!("frontier queue qualification: round {round} did not complete: {status:?}");
-                std::process::exit(1);
-            }
-            let mut ptr = std::ptr::null_mut();
-            readback.Map(0, None, Some(&mut ptr))?;
-            let actual = std::slice::from_raw_parts(ptr.cast::<u32>(), WORDS);
-            let mismatch = actual.iter().enumerate().find_map(|(i, &v)| {
-                let expected = (input(round, i) ^ salt).wrapping_mul(1664525).wrapping_add(1013904223);
-                (v != expected).then_some((i, v, expected))
-            });
-            readback.Unmap(0, None);
-            if let Some((i, got, expected)) = mismatch {
-                anyhow::bail!("round {round}, word {i}: {got:#x} != {expected:#x}");
-            }
+            compute.list.ResourceBarrier(&[crate::host::transition(data, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
+            submitted(compute.list.Close(), "compute close");
+            submitted(direct.reset(), "direct reset");
+            direct.list.ResourceBarrier(&[crate::host::transition(data, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            direct.list.CopyBufferRegion(readback, 0, data, 0, BYTES);
+            direct.list.ResourceBarrier(&[crate::host::transition(data, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            submitted(direct.list.Close(), "direct close");
+            let a = submitted(copy.list.cast::<ID3D12CommandList>(), "copy list cast");
+            let b = submitted(compute.list.cast::<ID3D12CommandList>(), "compute list cast");
+            let c = submitted(direct.list.cast::<ID3D12CommandList>(), "direct list cast");
+            copy_t.queue.ExecuteCommandLists(&[Some(a)]);
+            submitted(copy_t.queue.Signal(&copy_t.fence, round), "COPY signal");
+            submitted(compute_t.queue.Wait(&copy_t.fence, round), "COMPUTE waits COPY");
+            compute_t.queue.ExecuteCommandLists(&[Some(b)]);
+            submitted(compute_t.queue.Signal(&compute_t.fence, round), "COMPUTE signal");
+            submitted(direct_t.queue.Wait(&compute_t.fence, round), "DIRECT waits COMPUTE");
+            direct_t.queue.ExecuteCommandLists(&[Some(c)]);
+            submitted(direct_t.queue.Signal(&direct_t.fence, round), "DIRECT signal");
+            slot.round = round;
         }
+        for slot in &mut slots { slot.retire(lanes, *event); }
+        println!("native queue window={WINDOW}, rounds={ROUNDS}, elapsed_ms={:.3}", started.elapsed().as_secs_f64() * 1000.0);
         Ok(WORDS * ROUNDS as usize)
     }
 }
