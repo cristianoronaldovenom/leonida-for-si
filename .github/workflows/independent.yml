@@ -21,3 +21,14 @@ jobs:
       - run: |
           g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer frontier-independent/scheduler-test.cpp -o /tmp/scheduler-sanitized
           /tmp/scheduler-sanitized
+  native-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+          persist-credentials: false
+      - run: cmake -S frontier-independent -B independent-build -A x64
+      - run: cmake --build independent-build --config Release
+      - run: ctest --test-dir independent-build -C Release --output-on-failure
