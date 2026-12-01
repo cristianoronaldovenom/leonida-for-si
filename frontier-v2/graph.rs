@@ -65,6 +65,7 @@ pub(crate) struct Graph {
     global: Option<Ticket>,
     resources: HashMap<usize, Hazard>,
     history: VecDeque<(u64, Ticket)>,
+    evicted: [Option<(u64, Ticket)>; N],
 }
 
 impl Graph {
@@ -73,8 +74,16 @@ impl Graph {
     /// A future multi-queue backend must obtain it from all real fences.
     pub(crate) fn retire_prefix(&mut self, number: u64) {
         self.retired_number = self.retired_number.max(number.min(self.last_number));
-        // Retiring a prefix must still work after old explicit IDs were
-        // evicted. The per-queue completion may remain conservative then.
+        // A per-queue watermark preserves completion of evicted history.
+        // Before its submission retires, remain conservative for that queue.
+        for (q, entry) in self.evicted.iter_mut().enumerate() {
+            if let Some((n, t)) = *entry {
+                if n <= self.retired_number {
+                    self.completed[q] = self.completed[q].max(t.value);
+                    *entry = None;
+                }
+            }
+        }
         while self.history.front().is_some_and(|(n, _)| *n <= self.retired_number) {
             if let Some((_, t)) = self.history.pop_front() {
                 let q = t.queue.index();
@@ -95,12 +104,32 @@ impl Graph {
         let q = queue.index();
         let signal = self.sent[q].checked_add(1)?;
         let dependency = if after > self.retired_number {
-            self.history.iter().find(|(n, _)| *n == after).map(|(_, t)| *t)
+            self.history.binary_search_by_key(&after, |(n, _)| *n)
+                .ok().map(|i| self.history[i].1)
         } else {
             None
         };
         let unknown = after > self.retired_number && dependency.is_none();
-        let saturated = self.resources.len().saturating_add(uses.len()) > RESOURCE_LIMIT;
+        // Avoid a full-table scan on ordinary submissions. Reclaim completed
+        // hazards only when the upper bound would otherwise force a barrier.
+        if self.resources.len().saturating_add(uses.len()) > RESOURCE_LIMIT {
+            let completed = self.completed;
+            self.resources.retain(|_, h| {
+                h.writer.is_some_and(|t| t.value > completed[t.queue.index()])
+                    || h.readers.iter().zip(completed).any(|(&r, c)| r > c)
+            });
+        }
+        // Count only new resources. Repeated accesses to known resources
+        // must not exhaust the resource table.
+        let saturated = self.resources.len().saturating_add(uses.len()) > RESOURCE_LIMIT
+            && {
+                let mut new = std::collections::HashSet::new();
+                uses.iter().filter(|u| !self.resources.contains_key(&u.resource))
+                    .any(|u| {
+                        new.insert(u.resource);
+                        self.resources.len().saturating_add(new.len()) > RESOURCE_LIMIT
+                    })
+            };
         let serialized = opaque || unknown || saturated;
         let mut needs = [0; N];
         let mut add = |ticket: Ticket| {
@@ -155,7 +184,11 @@ impl Graph {
         self.sent[q] = signal;
         self.last_number = number;
         self.history.push_back((number, ticket));
-        if self.history.len() > HISTORY_LIMIT { self.history.pop_front(); }
+        if self.history.len() > HISTORY_LIMIT {
+            if let Some((n, t)) = self.history.pop_front() {
+                self.evicted[t.queue.index()] = Some((n, t));
+            }
+        }
         Some(Plan { queue, signal, waits, serialized })
     }
 }
@@ -233,6 +266,41 @@ mod tests {
         assert_eq!(g.plan(1, Queue::Direct, &[w(2), r(2), w(2)], false, 0).unwrap().waits, [0; N]);
         assert_eq!(g.plan(2, Queue::Compute, &[r(2)], false, 0).unwrap().waits, [1, 0, 0]);
     }
+    #[test]
+    fn evicted_fences_complete_only_after_confirmed_prefix() {
+        let mut g = Graph::default();
+        g.plan(1, Queue::Copy, &[w(42)], false, 0).unwrap();
+        for n in 2..=HISTORY_LIMIT as u64 + 1 {
+            g.plan(n, Queue::Direct, &[], false, 0).unwrap();
+        }
+        assert_eq!(g.completed[Queue::Copy.index()], 0);
+        g.retire_prefix(1);
+        assert_eq!(g.completed[Queue::Copy.index()], 1);
+        assert_eq!(g.plan(HISTORY_LIMIT as u64 + 2, Queue::Compute, &[r(42)], false, 1).unwrap().waits, [0; N]);
+    }
+
+    #[test]
+    fn retired_resources_are_reclaimed_without_losing_live_writers() {
+        let mut g = Graph::default();
+        let old: Vec<_> = (0..RESOURCE_LIMIT).map(w).collect();
+        g.plan(1, Queue::Direct, &old, false, 0).unwrap();
+        g.plan(2, Queue::Copy, &[w(0)], false, 0).unwrap();
+        g.retire_prefix(1);
+        let next = g.plan(3, Queue::Compute, &[w(0), w(RESOURCE_LIMIT)], false, 0).unwrap();
+        assert!(!next.serialized);
+        assert_eq!(next.waits, [0, 0, 1]);
+        assert_eq!(g.resources.len(), 2);
+    }
+
+    #[test]
+    fn repeated_resources_do_not_force_global_barrier() {
+        let mut g = Graph::default();
+        let many = vec![w(7); RESOURCE_LIMIT + 1];
+        assert!(!g.plan(1, Queue::Copy, &many, false, 0).unwrap().serialized);
+        assert_eq!(g.resources.len(), 1);
+        assert_eq!(g.plan(2, Queue::Direct, &[r(7)], false, 1).unwrap().waits, [0, 0, 1]);
+    }
+
     #[test]
     fn adaptive_cap_only_reduces_under_pressure() {
         assert_eq!(flight_limit(256, true, true, true), 64);
