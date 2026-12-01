@@ -33,6 +33,31 @@ int main() {
     assert(cap.observe({1,0,0}));
     assert(cap.submit(Queue::direct, {}, {}, [](const Plan&){return false;}).result == Result::poisoned);
     assert(cap.submit(Queue::copy, {}, {}, ok).result == Result::poisoned);
+    Scheduler bounded({4,4,4}, 100, 2);
+    auto x = *bounded.register_resource(9, 1);
+    auto y = *bounded.register_resource(10, 1);
+    assert(!bounded.register_resource(11, 1));
+    const Use duplicates[] = {{x,Access::read},{x,Access::write},{y,Access::read}};
+    const Ticket future{Queue::compute,1};
+    bool called = false;
+    assert(bounded.submit(Queue::direct,duplicates,std::span(&future,1),[&](const Plan&){
+        called=true;return true;
+    }).result==Result::invalid);
+    assert(!called && bounded.sent()==Values{});
+    assert(bounded.submit(Queue::direct,duplicates,{},ok).result==Result::submitted);
+    const Use read_x{x,Access::read};
+    auto next=bounded.submit(Queue::compute,std::span(&read_x,1),{},ok);
+    assert(next.plan->waits[0]==1);
+    assert(!bounded.retire(x));
+    assert(bounded.observe(bounded.sent()));
+    assert(bounded.retire(x));
+    assert(bounded.register_resource(11,1));
+    Scheduler exception({1,1,1},10);
+    try {
+        exception.submit(Queue::direct,{},{},[](const Plan&)->bool{throw std::runtime_error("backend");});
+        assert(false);
+    } catch(const std::runtime_error&) {}
+    assert(exception.poisoned());
     Scheduler lost({1,1,1}, 10);
     assert(!lost.observe({0,UINT64_MAX,0}) && lost.poisoned());
     // Randomized dependency oracle: each conflicting previous operation
@@ -43,12 +68,14 @@ int main() {
     struct Node { Use use; Ticket ticket; Values ancestors; };
     std::array<std::vector<Values>, queues> ancestry;
     for (auto& q: ancestry) q.push_back({});
-    std::vector<Node> history;
+    std::array<std::vector<Node>,16> history;
     std::mt19937 rng(12345);
     for (unsigned i=0;i<4000;++i) {
         auto q=static_cast<Queue>(rng()%queues);
-        Use u{resources[rng()%resources.size()],rng()%3==0?Access::write:Access::read};
-        auto out=model.submit(q,std::span(&u,1),{},ok);
+        std::vector<Use> uses;
+        for(unsigned n=0, count=1+rng()%8;n<count;++n)
+            uses.push_back({resources[rng()%resources.size()],rng()%3==0?Access::write:Access::read});
+        auto out=model.submit(q,uses,{},ok);
         assert(out.result==Result::submitted);
         auto plan=*out.plan;
         auto qi=index(q);
@@ -57,12 +84,13 @@ int main() {
             auto dep=ancestry[p].at(plan.waits[p]);
             for(unsigned k=0;k<queues;++k) prev[k]=std::max(prev[k],dep[k]);
         }
-        for(const auto& old:history) if(old.use.resource.id==u.resource.id &&
-            (old.use.access==Access::write || u.access==Access::write))
-            assert(prev[index(old.ticket.queue)]>=old.ticket.value);
+        for(const auto& u:uses) for(const auto& old:history[u.resource.id-1])
+            if(old.use.resource.id==u.resource.id &&
+               (old.use.access==Access::write || u.access==Access::write))
+                assert(prev[index(old.ticket.queue)]>=old.ticket.value);
         prev[qi]=plan.signal.value;
         ancestry[qi].push_back(prev);
-        history.push_back({u,plan.signal,prev});
+        for(const auto& u:uses) history[u.resource.id-1].push_back({u,plan.signal,prev});
     }
-    std::cout<<"Scheduler: 4000 randomized submissions, hazard oracle and admission tests passed\n";
+    std::cout<<"Scheduler: 4000 randomized multi-resource submissions, hazard oracle and admission tests passed\n";
 }
