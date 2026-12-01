@@ -1,0 +1,44 @@
+diff --git a/crates/victory-shader/src/emit/bitcode/opt.rs b/crates/victory-shader/src/emit/bitcode/opt.rs
+--- a/crates/victory-shader/src/emit/bitcode/opt.rs
++++ b/crates/victory-shader/src/emit/bitcode/opt.rs
+@@ -7673,9 +7673,12 @@
+                 0x8002_0502, // out[64 + t] = v5
+             ];
+ 
+-            // Negative 3: UAV `buffer_load_dword` call between two reads keeps all 5 barriers.
+-            let mut neg_uav_load_words = rar_words.to_vec();
+-            neg_uav_load_words.splice(7..7, [0xE030_1000, 0x8002_0802]); // buffer_load_dword v8, v2, s[8:11], 0 offen
++            // Negative 3: a live UAV load between the reads keeps all 5 barriers.
++            // Keep its result observable so DEFAULT dead-code elimination
++            // cannot erase this negative control before barrier folding.
++            let mut neg_uav_load_words = rar_words.to_vec();
++            neg_uav_load_words.splice(7..7, [0xE030_1000, 0x8002_0802]); // load v8 from out[t]
++            neg_uav_load_words.extend([0xE070_1300, 0x8002_0802]); // out[192 + t] = v8
+ 
+             let hw = hw_host();
+             let warp = Host::new(true).ok();
+@@ -7756,15 +7759,15 @@
+                             p,
+                             &Dispatch {
+                                 roots: vec![(0, Root::Constants(ud))],
+-                                views: &[View::RawUav(192)],
+-                                samplers: &[],
+-                                groups: [1, 1, 1],
+-                            },
+-                        )
+-                        .expect("dispatch")[0]
+-                            .clone()
+-                    };
+-                    let out0 = run_one(&r0, &p0, &s0);
++                                views: &[View::RawUav(if label == "neg_uav_load_between_reads" { 256 } else { 192 })],
++                                samplers: &[],
++                                groups: [1, 1, 1],
++                            },
++                        )
++                        .expect("dispatch")[0]
++                            .clone()
++                    };
++                    let out0 = run_one(&r0, &p0, &s0);
+                     let outb = run_one(&rb, &pb, &sb);
+                     let outa = run_one(&ra, &pa, &sa);
+                     assert_eq!(outb, out0, "{label} ({host_name}): BARRIERS vs 0 mismatch");

@@ -155,6 +155,12 @@ try {
     $recordingHash = (Get-FileHash -LiteralPath $normalizedRecording -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedRecording)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedRecording)
+    $shaderFixturePatch = Join-Path $root 'frontier-patches/live-shader-barrier-fixture.patch'
+    $normalizedShaderFixture = Join-Path $patchDirectory 'live-shader-barrier-fixture.patch'
+    [IO.File]::WriteAllText($normalizedShaderFixture, [IO.File]::ReadAllText($shaderFixturePatch).Replace($crlf, $lf), $utf8)
+    $shaderFixtureHash = (Get-FileHash -LiteralPath $normalizedShaderFixture -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedShaderFixture)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedShaderFixture)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -197,6 +203,7 @@ try {
         upstreamTestInventoryPatchSha256 = $testHash
         scratchBarrierPatchSha256 = $allocatorHash
         commandRecordingPatchSha256 = $recordingHash
+        shaderBarrierFixtureSha256 = $shaderFixtureHash
         toolchain = $toolchain
         binarySha256 = $binaryHash
         workspaceValidationPassed = [bool]($Validate -or $ValidateOnly)
