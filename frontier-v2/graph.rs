@@ -77,11 +77,12 @@ impl Graph {
         // A per-queue watermark preserves completion of evicted history.
         // Before its submission retires, remain conservative for that queue.
         for (q, entry) in self.evicted.iter_mut().enumerate() {
-            if let Some((n, t)) = *entry {
-                if n <= self.retired_number {
+            match *entry {
+                Some((n, t)) if n <= self.retired_number => {
                     self.completed[q] = self.completed[q].max(t.value);
                     *entry = None;
                 }
+                _ => {}
             }
         }
         while self.history.front().is_some_and(|(n, _)| *n <= self.retired_number) {
@@ -185,9 +186,8 @@ impl Graph {
         self.last_number = number;
         self.history.push_back((number, ticket));
         if self.history.len() > HISTORY_LIMIT {
-            if let Some((n, t)) = self.history.pop_front() {
-                self.evicted[t.queue.index()] = Some((n, t));
-            }
+            let (n, t) = self.history.pop_front().expect("history exceeds limit");
+            self.evicted[t.queue.index()] = Some((n, t));
         }
         Some(Plan { queue, signal, waits, serialized })
     }

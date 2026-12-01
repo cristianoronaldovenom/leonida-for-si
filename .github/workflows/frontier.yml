@@ -1,7 +1,7 @@
 name: Frontier Windows build
 on:
   push:
-    branches: [main]
+    branches: [main, pc-compatibility-upgrade]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -54,7 +54,9 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - name: Test frame metrics on synthetic data
-        run: python frontier-frame-metrics.py --self-test
+        run: |
+          python frontier-frame-metrics.py --self-test
+          python frontier-compare.py --self-test
       - name: Strict workspace validation
         shell: pwsh
         run: ./Frontier-Build.ps1 -Initialize -ValidateOnly
