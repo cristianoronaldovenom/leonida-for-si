@@ -241,6 +241,12 @@ try {
     $mappingUnionHash = (Get-FileHash -LiteralPath $normalizedMappingUnion -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedMappingUnion)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedMappingUnion)
+    $adaptiveBudgetPatch = Join-Path $root 'frontier-patches/adaptive-device-memory.patch'
+    $normalizedAdaptiveBudget = Join-Path $patchDirectory 'adaptive-device-memory.patch'
+    [IO.File]::WriteAllText($normalizedAdaptiveBudget, [IO.File]::ReadAllText($adaptiveBudgetPatch).Replace($crlf, $lf), $utf8)
+    $adaptiveBudgetHash = (Get-FileHash -LiteralPath $normalizedAdaptiveBudget -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedAdaptiveBudget)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedAdaptiveBudget)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -295,6 +301,7 @@ try {
         descriptorWorkPatchSha256 = $descriptorHash
         rangeLockPatchSha256 = $rangeHash
         mappingUnionPatchSha256 = $mappingUnionHash
+        adaptiveDeviceMemoryPatchSha256 = $adaptiveBudgetHash
         nativeQueueExampleSha256 = $queueExampleHash
         warpQueueQualificationPassed = [bool]($Validate -or $ValidateOnly)
         defaultAdapterQueueQualificationPassed = [bool]$GpuSmoke
