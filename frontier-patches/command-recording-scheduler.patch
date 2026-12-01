@@ -223,7 +223,7 @@ diff --git a/crates/victory-gpu/src/list/thin.rs b/crates/victory-gpu/src/list/t
  }
  
  /// The recordings of submitted lists, in order (one that was not begun is left
-@@ -1586,7 +1660,65 @@
+@@ -1586,7 +1660,66 @@
          assert!(at::<u32>(&w[1..], 2, 0).is_null());
      }
  
@@ -236,7 +236,8 @@ diff --git a/crates/victory-gpu/src/list/thin.rs b/crates/victory-gpu/src/list/t
 +            let mut i = held(&r.inner);
 +            i.scheduled = true;
 +            i.handed = 5;
-+            for _ in 0..5 { i.chunks.push_back(vec![Plain::STENCIL_REF as u64 | (1 << 16), 0]); }
++            for _ in 0..4 { i.chunks.push_back(vec![Plain::STENCIL_REF as u64 | (1 << 16), 0]); }
++            i.chunks.push_back(vec![CLOSE]);
 +        }
 +        assert!(r.run_slice(2));
 +        {
