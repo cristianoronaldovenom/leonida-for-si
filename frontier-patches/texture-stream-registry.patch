@@ -44,13 +44,43 @@ diff --git a/crates/victory-gpu/src/texture/ahead.rs b/crates/victory-gpu/src/te
      }
      let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
      if crate::residency::pressured()
-@@ -252,9 +255,16 @@
+@@ -252,39 +255,68 @@
      {
          return turned_down();
      }
 -    if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
 -        return turned_down();
 -    }
+-    super::PICKING.set(Some(there));
+-    let staging = super::staging(resource, &copy, first);
+-    super::PICKING.set(None);
+-    let Some(staging) = staging.filter(|s| {
+-        !s.on_demand && !s.is_gpu() && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
+-    }) else {
+-        copy.ahead.store(LISTED, Relaxed);
+-        return turned_down();
+-    };
+-    let bytes = staging.read as u64;
+-    let contained = CONTENDED.load(Relaxed) && admit();
+-    // Apply the hard limit on every claim. Checking BYTES then fetch_add
+-    // allowed concurrent claimants and large textures to overshoot the cap.
+-    let limit = if contained { most.min(admit_bytes()) } else { most };
+-    if BYTES.fetch_update(Relaxed, Relaxed, |used| reservation(used, bytes, limit)).is_err() {
+-        DEFERRED_BYTES.fetch_add(bytes, Relaxed);
+-        copy.ahead.store(LISTED, Relaxed);
+-        return turned_down();
+-    }
+-    if super::no_wait() && super::fill_unlocked() {
+-        staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
+-    }
+-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+-    {
+-        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+-        way.push((job.copy.serial, job.clone()));
+-        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+-    }
+-    Some(Taken::New(job))
+-}
 +    {
 +        // Publish the reservation under the same mutex that list uploads
 +        // acquire after observing PENDING. They cannot miss this marker.
@@ -61,47 +91,30 @@ diff --git a/crates/victory-gpu/src/texture/ahead.rs b/crates/victory-gpu/src/te
 +        assert!(way.insert(copy.serial, None).is_none());
 +        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
 +    }
-     super::PICKING.set(Some(there));
-     let staging = super::staging(resource, &copy, first);
-     super::PICKING.set(None);
-@@ -261,9 +271,11 @@
-     let Some(staging) = staging.filter(|s| {
-         !s.on_demand && !s.is_gpu() && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
-     }) else {
--        copy.ahead.store(LISTED, Relaxed);
--        return turned_down();
--    };
--    let bytes = staging.read as u64;
++    super::PICKING.set(Some(there));
++    let staging = super::staging(resource, &copy, first);
++    super::PICKING.set(None);
++    let Some(staging) = staging.filter(|s| {
++        !s.on_demand && !s.is_gpu() && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
++    }) else {
 +        abandon(&copy);
 +        return turned_down();
 +    };
 +    // Host-linear staging can be larger than the guest's tiled payload.
 +    // Budget whichever is larger, and release precisely that reservation.
 +    let bytes = staging_cost(staging.read as u64, staging.bytes);
-     let contained = CONTENDED.load(Relaxed) && admit();
-     // Apply the hard limit on every claim. Checking BYTES then fetch_add
-@@ -271,7 +283,7 @@
-     let limit = if contained { most.min(admit_bytes()) } else { most };
-     if BYTES.fetch_update(Relaxed, Relaxed, |used| reservation(used, bytes, limit)).is_err() {
--        DEFERRED_BYTES.fetch_add(bytes, Relaxed);
--        copy.ahead.store(LISTED, Relaxed);
--        return turned_down();
++    let contained = CONTENDED.load(Relaxed) && admit();
++    // Apply the hard limit on every claim. Checking BYTES then fetch_add
++    // allowed concurrent claimants and large textures to overshoot the cap.
++    let limit = if contained { most.min(admit_bytes()) } else { most };
++    if BYTES.fetch_update(Relaxed, Relaxed, |used| reservation(used, bytes, limit)).is_err() {
 +        DEFERRED_BYTES.fetch_add(bytes, Relaxed);
 +        abandon(&copy);
 +        return turned_down();
-     }
-     if super::no_wait() && super::fill_unlocked() {
-@@ -278,13 +290,33 @@
-         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
-     }
--    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
--    {
--        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
--        way.push((job.copy.serial, job.clone()));
--        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
--    }
--    Some(Taken::New(job))
--}
++    }
++    if super::no_wait() && super::fill_unlocked() {
++        staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
++    }
 +    let job = Arc::new(Job { staging, copy, reserved: bytes, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
 +    {
 +        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -152,69 +165,83 @@ diff --git a/crates/victory-gpu/src/texture/ahead.rs b/crates/victory-gpu/src/te
  }
  
  /// The copy queue and its threads, made on first use.
-@@ -395,9 +433,9 @@
+@@ -395,30 +433,33 @@
      }
  
      fn work(self) {
 -        let mut value = 0;
 -        loop {
 -            let mut jobs = Vec::new();
-+        let mut value = 0u64;
-+        let mut jobs = Vec::with_capacity(BATCH.1);
-+        loop {
-             {
-                 let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-                 while queue.is_empty() {
-@@ -404,9 +442,8 @@
-                     queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
-                 }
-                 let mut bytes = 0;
+-            {
+-                let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+-                while queue.is_empty() {
+-                    queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+-                }
+-                let mut bytes = 0;
 -                while bytes < BATCH.0 && jobs.len() < BATCH.1
 -                    && let Some(job) = queue.pop_front()
 -                {
 -                    bytes += job.staging.read as u64;
 -                    jobs.push(job);
 -                }
+-            }
+-            value += 1;
+-            if let Err(e) = self.copy(&jobs, value) {
+-                // The jobs may be referenced by commands already submitted.
+-                // Do not mark them DONE, run descriptor flips, or free staging
+-                // on an unconfirmed fence. Use the existing GPU failure path.
+-                crate::host::fail(format_args!("texture COPY batch {value} failed: {e}"));
+-            }
+-            finish(jobs);
++        let mut value = 0u64;
++        let mut jobs = Vec::with_capacity(BATCH.1);
++        loop {
++            {
++                let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
++                while queue.is_empty() {
++                    queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
++                }
++                let mut bytes = 0;
 +                while queue.front().is_some_and(|job| batch_fits(bytes, jobs.len(), job.reserved)) {
 +                    let job = queue.pop_front().expect("front checked");
 +                    bytes += job.reserved;
 +                    jobs.push(job);
 +                }
-@@ -414,4 +451,7 @@
--            value += 1;
--            if let Err(e) = self.copy(&jobs, value) {
++            }
 +            let Some(next) = value.checked_add(1u64).filter(|&next| next != u64::MAX) else {
 +                crate::host::fail(format_args!("texture COPY fence timeline exhausted"));
 +            };
 +            value = next;
 +            if let Err(e) = self.copy(&jobs, value) {
-                 // The jobs may be referenced by commands already submitted.
-                 // Do not mark them DONE, run descriptor flips, or free staging
-@@ -419,6 +459,7 @@
-                 crate::host::fail(format_args!("texture COPY batch {value} failed: {e}"));
-             }
--            finish(jobs);
++                // The jobs may be referenced by commands already submitted.
++                // Do not mark them DONE, run descriptor flips, or free staging
++                // on an unconfirmed fence. Use the existing GPU failure path.
++                crate::host::fail(format_args!("texture COPY batch {value} failed: {e}"));
++            }
 +            finish(&jobs);
 +            jobs.clear();
          }
      }
  
-@@ -502,7 +543,7 @@
+@@ -502,15 +543,15 @@
  }
  
  /// The jobs' copies have run.
 -fn finish(jobs: Vec<Arc<Job>>) {
 -    for job in &jobs {
-+fn finish(jobs: &[Arc<Job>]) {
-+    for job in jobs {
-         job.staging.uploaded.store(true, Relaxed);
-         job.staging.dirty.store(false, Relaxed);
-@@ -509,8 +550,8 @@
-         job.staging.note_held();
-         job.copy.ahead.store(DONE, Relaxed);
+-        job.staging.uploaded.store(true, Relaxed);
+-        job.staging.dirty.store(false, Relaxed);
+-        job.staging.note_held();
+-        job.copy.ahead.store(DONE, Relaxed);
 -        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
 -    }
 -    for job in &jobs {
++fn finish(jobs: &[Arc<Job>]) {
++    for job in jobs {
++        job.staging.uploaded.store(true, Relaxed);
++        job.staging.dirty.store(false, Relaxed);
++        job.staging.note_held();
++        job.copy.ahead.store(DONE, Relaxed);
 +        BYTES.fetch_sub(job.reserved, Relaxed);
 +    }
 +    for job in jobs {
