@@ -37,7 +37,7 @@ jobs:
         shell: pwsh
         run: |
           $r = Get-Content -Raw frontier-build/build-receipt.json | ConvertFrom-Json
-          if ($r.parentCommit -ne $env:GITHUB_SHA -or -not $r.sendPoolProductionPatchSha256 -or -not $r.frameWorkerBatchingPatchSha256 -or -not $r.presentSlotRingPatchSha256 -or -not $r.textureStreamRegistryPatchSha256 -or -not $r.sparsePieceMergePatchSha256 -or -not $r.cliSmokePassed) { throw 'Build receipt incomplete or from a different commit' }
+          if ($r.parentCommit -ne $env:GITHUB_SHA -or -not $r.sendPoolProductionPatchSha256 -or -not $r.frameWorkerBatchingPatchSha256 -or -not $r.presentSlotRingPatchSha256 -or -not $r.textureStreamRegistryPatchSha256 -or -not $r.sparsePieceMergePatchSha256 -or -not $r.defaultUploadFastpathPatchSha256 -or -not $r.cliSmokePassed) { throw 'Build receipt incomplete or from a different commit' }
           $actual = (Get-FileHash frontier-build/x86_64-pc-windows-msvc/release/victory.exe -Algorithm SHA256).Hash
           if ($r.binarySha256 -ne $actual) { throw 'Release binary hash mismatch' }
       - uses: actions/upload-artifact@v4
@@ -64,7 +64,7 @@ jobs:
         shell: pwsh
         run: |
           $r = Get-Content -Raw frontier-build/validation-receipt.json | ConvertFrom-Json
-          if ($r.parentCommit -ne $env:GITHUB_SHA -or -not $r.sendPoolProductionPatchSha256 -or -not $r.frameWorkerBatchingPatchSha256 -or -not $r.presentSlotRingPatchSha256 -or -not $r.textureStreamRegistryPatchSha256 -or -not $r.sparsePieceMergePatchSha256 -or -not $r.workspaceValidationPassed -or -not $r.warpQueueQualificationPassed) { throw 'Validation receipt incomplete or from a different commit' }
+          if ($r.parentCommit -ne $env:GITHUB_SHA -or -not $r.sendPoolProductionPatchSha256 -or -not $r.frameWorkerBatchingPatchSha256 -or -not $r.presentSlotRingPatchSha256 -or -not $r.textureStreamRegistryPatchSha256 -or -not $r.sparsePieceMergePatchSha256 -or -not $r.defaultUploadFastpathPatchSha256 -or -not $r.workspaceValidationPassed -or -not $r.warpQueueQualificationPassed) { throw 'Validation receipt incomplete or from a different commit' }
       - uses: actions/upload-artifact@v4
         with:
           name: frontier-validation-receipt
