@@ -22,6 +22,8 @@ jobs:
         run: |
           rustc --edition=2021 --test -D warnings frontier-v2/graph.rs -o /tmp/frontier-graph-tests
           /tmp/frontier-graph-tests
+      - name: Test independent displayed-frame gate
+        run: python3 frontier-display-qualify.py --self-test
   release-build:
     runs-on: windows-latest
     timeout-minutes: 90
