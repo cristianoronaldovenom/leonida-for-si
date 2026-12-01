@@ -223,6 +223,12 @@ try {
     $fastSubmitHash = (Get-FileHash -LiteralPath $normalizedFastSubmit -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedFastSubmit)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedFastSubmit)
+    $descriptorPatch = Join-Path $root 'frontier-patches/descriptor-work-union.patch'
+    $normalizedDescriptor = Join-Path $patchDirectory 'descriptor-work-union.patch'
+    [IO.File]::WriteAllText($normalizedDescriptor, [IO.File]::ReadAllText($descriptorPatch).Replace($crlf, $lf), $utf8)
+    $descriptorHash = (Get-FileHash -LiteralPath $normalizedDescriptor -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedDescriptor)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedDescriptor)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -274,6 +280,7 @@ try {
         syntheticMetadataSourceSha256 = $syntheticMetadataSourceHash
         uavRetirementPatchSha256 = $retireHash
         fastSubmitAndMappingPatchSha256 = $fastSubmitHash
+        descriptorWorkPatchSha256 = $descriptorHash
         nativeQueueExampleSha256 = $queueExampleHash
         warpQueueQualificationPassed = [bool]($Validate -or $ValidateOnly)
         defaultAdapterQueueQualificationPassed = [bool]$GpuSmoke
