@@ -190,7 +190,7 @@ diff --git a/crates/victory-gpu/src/host/upq.rs b/crates/victory-gpu/src/host/up
          let [sent, bytes, fallback] = [0, 1, 2].map(|i| STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
          if threshold == 0 {
              tracing::info!(
-@@ -308,7 +392,16 @@
+@@ -507,7 +591,16 @@
                  allocator.Reset().unwrap();
                  list.Reset(&allocator, None).unwrap();
                  // Unaligned sizes/offsets, separated ranges, and a repeated source span.
