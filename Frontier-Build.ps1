@@ -211,6 +211,12 @@ try {
     $nativeText = $fixtureRegex.Replace($nativeText, $syntheticFixture.Replace($crlf, $lf) + $lf, 1)
     [IO.File]::WriteAllText($nativeFile, $nativeText, $utf8)
     $syntheticMetadataSourceHash = (Get-FileHash -LiteralPath $nativeFile -Algorithm SHA256).Hash
+    $retirePatch = Join-Path $root 'frontier-patches/fence-indexed-uav-retirement.patch'
+    $normalizedRetire = Join-Path $patchDirectory 'fence-indexed-uav-retirement.patch'
+    [IO.File]::WriteAllText($normalizedRetire, [IO.File]::ReadAllText($retirePatch).Replace($crlf, $lf), $utf8)
+    $retireHash = (Get-FileHash -LiteralPath $normalizedRetire -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedRetire)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedRetire)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -260,6 +266,7 @@ try {
         backingListPoolPatchSha256 = $backPoolHash
         nativeQueueModuleSha256 = $queueModuleHash
         syntheticMetadataSourceSha256 = $syntheticMetadataSourceHash
+        uavRetirementPatchSha256 = $retireHash
         nativeQueueExampleSha256 = $queueExampleHash
         warpQueueQualificationPassed = [bool]($Validate -or $ValidateOnly)
         defaultAdapterQueueQualificationPassed = [bool]$GpuSmoke
