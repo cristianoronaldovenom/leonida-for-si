@@ -276,6 +276,12 @@ try {
     $presentRingHash = (Get-FileHash -LiteralPath $normalizedPresentRing -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedPresentRing)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedPresentRing)
+    $streamRegistryPatch = Join-Path $root 'frontier-patches/texture-stream-registry.patch'
+    $normalizedStreamRegistry = Join-Path $patchDirectory 'texture-stream-registry.patch'
+    [IO.File]::WriteAllText($normalizedStreamRegistry, [IO.File]::ReadAllText($streamRegistryPatch).Replace($crlf, $lf), $utf8)
+    $streamRegistryHash = (Get-FileHash -LiteralPath $normalizedStreamRegistry -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedStreamRegistry)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedStreamRegistry)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -309,6 +315,7 @@ try {
         sendPoolProductionPatchSha256 = $sendPoolHash
         frameWorkerBatchingPatchSha256 = $batchHash
         presentSlotRingPatchSha256 = $presentRingHash
+        textureStreamRegistryPatchSha256 = $streamRegistryHash
         engineOverlaySha256 = $overlayHash
         upstreamLintPatchSha256 = $lintPatchHash
         renderQueuePatchSha256 = $renderPatchHash
