@@ -14,7 +14,9 @@
 using Microsoft::WRL::ComPtr;
 using namespace frontier;
 using namespace frontier::native;
-constexpr unsigned rounds = 36, words = 16384;
+constexpr unsigned rounds = 36, side = 128, words = side*side;
+constexpr UINT pitch = side*4;
+static_assert(pitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0);
 constexpr uint64_t bytes = uint64_t(words) * 4;
 constexpr uint32_t mask = 0x53a17b9d;
 ComPtr<ID3D12Resource> buffer(ID3D12Device* device,D3D12_HEAP_TYPE type,
@@ -30,6 +32,19 @@ ComPtr<ID3D12Resource> buffer(ID3D12Device* device,D3D12_HEAP_TYPE type,
         IID_PPV_ARGS(&result)),"buffer");
     return result;
 }
+ComPtr<ID3D12Resource> target(ID3D12Device* device) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type=D3D12_HEAP_TYPE_DEFAULT; heap.CreationNodeMask=1; heap.VisibleNodeMask=1;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D; desc.Width=side; desc.Height=side;
+    desc.DepthOrArraySize=1; desc.MipLevels=1; desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count=1; desc.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    ComPtr<ID3D12Resource> result;
+    check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
+        D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&result)),"render target");
+    return result;
+}
 void transition(ID3D12GraphicsCommandList* list,ID3D12Resource* buffer,
     D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after) {
     D3D12_RESOURCE_BARRIER b{};
@@ -42,8 +57,9 @@ uint32_t pattern(unsigned round,unsigned word) {
     return uint32_t(round)*0x9e3779b9u+uint32_t(word)*0x1020305u;
 }
 struct Slot {
-    ComPtr<ID3D12Resource> upload, input, output, readback;
-    Resource upload_id{},input_id{},output_id{},readback_id{};
+    ComPtr<ID3D12Resource> upload, input, output, image, readback;
+    Resource upload_id{},input_id{},output_id{},image_id{},readback_id{};
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
     unsigned round=0;
     std::optional<Ticket> readback_ticket;
 };
@@ -58,19 +74,29 @@ int main(int argc,char** argv) {
     check(D3D12CreateDevice(warp.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&device)),"device");
     Executor executor(device.Get(),16ull<<20);
     std::array<Slot,slots> resources;
+    D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{};
+    rtv_desc.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV; rtv_desc.NumDescriptors=slots;
+    ComPtr<ID3D12DescriptorHeap> rtv_heap;
+    check(device->CreateDescriptorHeap(&rtv_desc,IID_PPV_ARGS(&rtv_heap)),"RTV heap");
+    const auto rtv_start=rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    const auto rtv_stride=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     for(unsigned i=0;i<slots;++i) {
         auto& s=resources[i];
         s.upload=buffer(device.Get(),D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_GENERIC_READ);
         s.input=buffer(device.Get(),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_COMMON);
         s.output=buffer(device.Get(),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
         s.readback=buffer(device.Get(),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_COPY_DEST);
-        s.upload_id=executor.register_resource(4*i+1,s.upload.Get()).value();
-        s.input_id=executor.register_resource(4*i+2,s.input.Get()).value();
-        s.output_id=executor.register_resource(4*i+3,s.output.Get()).value();
-        s.readback_id=executor.register_resource(4*i+4,s.readback.Get()).value();
+        s.image=target(device.Get());
+        s.rtv.ptr=rtv_start.ptr+SIZE_T(i)*rtv_stride;
+        device->CreateRenderTargetView(s.image.Get(),nullptr,s.rtv);
+        s.upload_id=executor.register_resource(5*i+1,s.upload.Get()).value();
+        s.input_id=executor.register_resource(5*i+2,s.input.Get()).value();
+        s.output_id=executor.register_resource(5*i+3,s.output.Get()).value();
+        s.image_id=executor.register_resource(5*i+4,s.image.Get()).value();
+        s.readback_id=executor.register_resource(5*i+5,s.readback.Get()).value();
         if(executor.register_resource(100+i,s.input.Get())) return 1;
     }
-    if(executor.bytes()<slots*4*bytes) return 1;
+    if(executor.bytes()<slots*5*bytes) return 1;
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
     params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -97,6 +123,62 @@ void main(uint3 id : SV_DispatchThreadID) {
     pso_desc.CS={code->GetBufferPointer(),code->GetBufferSize()};
     ComPtr<ID3D12PipelineState> pso;
     check(device->CreateComputePipelineState(&pso_desc,IID_PPV_ARGS(&pso)),"PSO");
+    // The DIRECT lane consumes the compute output through a real pixel
+    // shader, draws a full-screen triangle and copies the rendered image.
+    D3D12_ROOT_PARAMETER graphics_param{};
+    graphics_param.ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+    graphics_param.ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC graphics_desc{};
+    graphics_desc.NumParameters=1; graphics_desc.pParameters=&graphics_param;
+    ComPtr<ID3DBlob> graphics_blob;
+    check(D3D12SerializeRootSignature(&graphics_desc,D3D_ROOT_SIGNATURE_VERSION_1,
+        &graphics_blob,nullptr),"graphics root serialization");
+    ComPtr<ID3D12RootSignature> graphics_root;
+    check(device->CreateRootSignature(0,graphics_blob->GetBufferPointer(),
+        graphics_blob->GetBufferSize(),IID_PPV_ARGS(&graphics_root)),"graphics root");
+    constexpr char graphics_shader[]=R"(
+ByteAddressBuffer data : register(t0);
+float4 vertex(uint id : SV_VertexID) : SV_Position {
+    return float4(id == 1 ? 3.0 : -1.0, id == 2 ? -3.0 : 1.0, 0.0, 1.0);
+}
+float4 pixel(float4 pos : SV_Position) : SV_Target {
+    uint offset = (uint(pos.y)*128u + uint(pos.x))*4u;
+    uint word = data.Load(offset);
+    return float4(word & 255u, (word >> 8u) & 255u,
+                  (word >> 16u) & 255u, word >> 24u) / 255.0;
+}
+)";
+    ComPtr<ID3DBlob> vs,ps;
+    check(D3DCompile(graphics_shader,sizeof(graphics_shader)-1,nullptr,nullptr,nullptr,
+        "vertex","vs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&vs,nullptr),"VS compile");
+    check(D3DCompile(graphics_shader,sizeof(graphics_shader)-1,nullptr,nullptr,nullptr,
+        "pixel","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&ps,nullptr),"PS compile");
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC graphics_pso_desc{};
+    graphics_pso_desc.pRootSignature=graphics_root.Get();
+    graphics_pso_desc.VS={vs->GetBufferPointer(),vs->GetBufferSize()};
+    graphics_pso_desc.PS={ps->GetBufferPointer(),ps->GetBufferSize()};
+    graphics_pso_desc.BlendState.RenderTarget[0].SrcBlend=D3D12_BLEND_ONE;
+    graphics_pso_desc.BlendState.RenderTarget[0].DestBlend=D3D12_BLEND_ZERO;
+    graphics_pso_desc.BlendState.RenderTarget[0].BlendOp=D3D12_BLEND_OP_ADD;
+    graphics_pso_desc.BlendState.RenderTarget[0].SrcBlendAlpha=D3D12_BLEND_ONE;
+    graphics_pso_desc.BlendState.RenderTarget[0].DestBlendAlpha=D3D12_BLEND_ZERO;
+    graphics_pso_desc.BlendState.RenderTarget[0].BlendOpAlpha=D3D12_BLEND_OP_ADD;
+    graphics_pso_desc.BlendState.RenderTarget[0].LogicOp=D3D12_LOGIC_OP_NOOP;
+    graphics_pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
+    graphics_pso_desc.SampleMask=UINT_MAX;
+    graphics_pso_desc.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;
+    graphics_pso_desc.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;
+    graphics_pso_desc.RasterizerState.DepthClipEnable=TRUE;
+    graphics_pso_desc.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
+    graphics_pso_desc.DepthStencilState.DepthFunc=D3D12_COMPARISON_FUNC_ALWAYS;
+    graphics_pso_desc.DepthStencilState.FrontFace={D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};
+    graphics_pso_desc.DepthStencilState.BackFace=graphics_pso_desc.DepthStencilState.FrontFace;
+    graphics_pso_desc.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    graphics_pso_desc.NumRenderTargets=1;
+    graphics_pso_desc.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+    graphics_pso_desc.SampleDesc.Count=1;
+    ComPtr<ID3D12PipelineState> graphics_pso;
+    check(device->CreateGraphicsPipelineState(&graphics_pso_desc,IID_PPV_ARGS(&graphics_pso)),"graphics PSO");
     auto verify=[&](Slot& s) {
         if(!s.round) return;
         D3D12_RANGE read{0,static_cast<SIZE_T>(bytes)};
@@ -143,22 +225,41 @@ void main(uint3 id : SV_DispatchThreadID) {
         transition(compute,s.output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
         transition(compute,s.input.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
         });
-        s.readback_ticket=submit(Queue::direct,{{s.output_id,Access::read},{s.readback_id,Access::write}},[&](auto* direct) {
-        transition(direct,s.output.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
-        direct->CopyBufferRegion(s.readback.Get(),0,s.output.Get(),0,bytes);
-        transition(direct,s.output.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+        s.readback_ticket=submit(Queue::direct,{{s.output_id,Access::read},
+            {s.image_id,Access::write},{s.readback_id,Access::write}},[&](auto* direct) {
+            transition(direct,s.output.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            transition(direct,s.image.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET);
+            direct->SetPipelineState(graphics_pso.Get());
+            direct->SetGraphicsRootSignature(graphics_root.Get());
+            direct->SetGraphicsRootShaderResourceView(0,s.output->GetGPUVirtualAddress());
+            const D3D12_VIEWPORT viewport{0,0,float(side),float(side),0,1};
+            const D3D12_RECT scissor{0,0,LONG(side),LONG(side)};
+            direct->RSSetViewports(1,&viewport); direct->RSSetScissorRects(1,&scissor);
+            direct->OMSetRenderTargets(1,&s.rtv,FALSE,nullptr);
+            direct->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            direct->DrawInstanced(3,1,0,0);
+            transition(direct,s.image.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION dst{},src{};
+            dst.pResource=s.readback.Get(); dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dst.PlacedFootprint.Footprint={DXGI_FORMAT_R8G8B8A8_UNORM,side,side,1,pitch};
+            src.pResource=s.image.Get(); src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            src.SubresourceIndex=0;
+            direct->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+            transition(direct,s.image.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+            transition(direct,s.output.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
         });
     }
     executor.drain();
     for(auto& s:resources) {
         verify(s);
         if(!executor.retire(s.upload_id)||!executor.retire(s.input_id)||
-           !executor.retire(s.output_id)||!executor.retire(s.readback_id)) return 1;
+           !executor.retire(s.output_id)||!executor.retire(s.image_id)||
+           !executor.retire(s.readback_id)) return 1;
     }
     if(executor.bytes()!=0) return 1;
     check(device->GetDeviceRemovedReason(),"device status");
     auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count();
     std::cout<<(hardware?"Hardware":"WARP")<<": "<<rounds*3<<" native queue submissions, "
-        <<rounds*words<<" verified words, "<<ms<<" ms, "<<executor.gpu_waits()
+        <<rounds*words<<" verified rendered pixels, "<<ms<<" ms, "<<executor.gpu_waits()
         <<" GPU waits, "<<executor.slot_waits()<<" allocator waits (fixture, not FPS)\n";
 }
