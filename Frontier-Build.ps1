@@ -33,6 +33,9 @@ if ($architecture -ne 'AMD64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
     throw 'Use a native x64 Windows PowerShell session; ARM64 is not qualified.'
 }
 $git = Find-RequiredTool 'git.exe'
+$parentCommit = @(Invoke-Checked $git @('-C', $root, 'rev-parse', 'HEAD'))[0]
+$tracked = @(Invoke-Checked $git @('-C', $root, 'status', '--porcelain', '--untracked-files=no'))
+if ($tracked.Count -ne 0) { throw 'Commit or preserve tracked local changes before producing a qualified build.' }
 $rustup = Find-RequiredTool 'rustup.exe'
 $cargo = Find-RequiredTool 'cargo.exe'
 $entry = @(Invoke-Checked $git @('-C', $root, 'ls-tree', 'HEAD', '--', $relative))
@@ -253,6 +256,12 @@ try {
     $pipelineTimingHash = (Get-FileHash -LiteralPath $normalizedPipelineTiming -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedPipelineTiming)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedPipelineTiming)
+    $sendPoolPatch = Join-Path $root 'frontier-patches/send-pool-production.patch'
+    $normalizedSendPool = Join-Path $patchDirectory 'send-pool-production.patch'
+    [IO.File]::WriteAllText($normalizedSendPool, [IO.File]::ReadAllText($sendPoolPatch).Replace($crlf, $lf), $utf8)
+    $sendPoolHash = (Get-FileHash -LiteralPath $normalizedSendPool -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedSendPool)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedSendPool)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -281,7 +290,9 @@ try {
     $binaryHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
     }
     $receipt = [ordered]@{
+        parentCommit = $parentCommit
         upstreamCommit = $pin
+        sendPoolProductionPatchSha256 = $sendPoolHash
         engineOverlaySha256 = $overlayHash
         upstreamLintPatchSha256 = $lintPatchHash
         renderQueuePatchSha256 = $renderPatchHash
@@ -319,7 +330,16 @@ try {
         gpuSmokePassed = [bool]$GpuSmoke
         gameCompatibilityVerified = $false
     }
-    $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $target $receiptName) -Encoding UTF8
+    $currentCommit = @(Invoke-Checked $git @('-C', $root, 'rev-parse', 'HEAD'))[0]
+    $trackedAfter = @(Invoke-Checked $git @('-C', $root, 'status', '--porcelain', '--untracked-files=no'))
+    if ($currentCommit -ne $parentCommit -or $trackedAfter.Count -ne 0) { throw 'Source changed during qualification; no receipt published.' }
+    $receiptTemp = Join-Path $target ($receiptName + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        $receipt | ConvertTo-Json | Set-Content -LiteralPath $receiptTemp -Encoding UTF8
+        Move-Item -LiteralPath $receiptTemp -Destination (Join-Path $target $receiptName) -Force
+    } finally {
+        if (Test-Path -LiteralPath $receiptTemp) { Remove-Item -LiteralPath $receiptTemp -Force }
+    }
     if ($ValidateOnly) { Write-Host 'Workspace validation passed.' } else { Write-Host ('Built: ' + $exe) }
     } finally { Pop-Location }
 } finally {
