@@ -34,8 +34,10 @@ if ($architecture -ne 'AMD64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
 }
 $git = Find-RequiredTool 'git.exe'
 $parentCommit = @(Invoke-Checked $git @('-C', $root, 'rev-parse', 'HEAD'))[0]
-$tracked = @(Invoke-Checked $git @('-C', $root, 'status', '--porcelain', '--untracked-files=no'))
-if ($tracked.Count -ne 0) { throw 'Commit or preserve tracked local changes before producing a qualified build.' }
+# Check parent tracked files independently of the initialized submodule.
+# The pinned submodule is checked explicitly below, including untracked files.
+$tracked = @(Invoke-Checked $git @('-C', $root, 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=all'))
+if ($tracked.Count -ne 0) { throw ('Tracked parent source changed: ' + ($tracked -join '; ')) }
 $rustup = Find-RequiredTool 'rustup.exe'
 $cargo = Find-RequiredTool 'cargo.exe'
 $entry = @(Invoke-Checked $git @('-C', $root, 'ls-tree', 'HEAD', '--', $relative))
@@ -262,6 +264,12 @@ try {
     $sendPoolHash = (Get-FileHash -LiteralPath $normalizedSendPool -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedSendPool)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedSendPool)
+    $batchPatch = Join-Path $root 'frontier-patches/frame-worker-batching.patch'
+    $normalizedBatch = Join-Path $patchDirectory 'frame-worker-batching.patch'
+    [IO.File]::WriteAllText($normalizedBatch, [IO.File]::ReadAllText($batchPatch).Replace($crlf, $lf), $utf8)
+    $batchHash = (Get-FileHash -LiteralPath $normalizedBatch -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedBatch)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedBatch)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -293,6 +301,7 @@ try {
         parentCommit = $parentCommit
         upstreamCommit = $pin
         sendPoolProductionPatchSha256 = $sendPoolHash
+        frameWorkerBatchingPatchSha256 = $batchHash
         engineOverlaySha256 = $overlayHash
         upstreamLintPatchSha256 = $lintPatchHash
         renderQueuePatchSha256 = $renderPatchHash
@@ -331,8 +340,12 @@ try {
         gameCompatibilityVerified = $false
     }
     $currentCommit = @(Invoke-Checked $git @('-C', $root, 'rev-parse', 'HEAD'))[0]
-    $trackedAfter = @(Invoke-Checked $git @('-C', $root, 'status', '--porcelain', '--untracked-files=no'))
-    if ($currentCommit -ne $parentCommit -or $trackedAfter.Count -ne 0) { throw 'Source changed during qualification; no receipt published.' }
+    $trackedAfter = @(Invoke-Checked $git @('-C', $root, 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=all'))
+    $upstreamAfter = @(Invoke-Checked $git @('-C', $source, 'rev-parse', 'HEAD'))[0]
+    $upstreamDirtyAfter = @(Invoke-Checked $git @('-C', $source, 'status', '--porcelain', '--untracked-files=normal'))
+    if ($currentCommit -ne $parentCommit -or $trackedAfter.Count -ne 0 -or $upstreamAfter -ne $pin -or $upstreamDirtyAfter.Count -ne 0) {
+        throw ('Source changed during qualification; no receipt published. Parent: ' + ($trackedAfter -join '; ') + ' Upstream: ' + ($upstreamDirtyAfter -join '; '))
+    }
     $receiptTemp = Join-Path $target ($receiptName + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
     try {
         $receipt | ConvertTo-Json | Set-Content -LiteralPath $receiptTemp -Encoding UTF8

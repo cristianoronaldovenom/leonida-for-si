@@ -1,0 +1,216 @@
+diff --git a/crates/victory-gpu/src/land.rs b/crates/victory-gpu/src/land.rs
+--- a/crates/victory-gpu/src/land.rs
++++ b/crates/victory-gpu/src/land.rs
+@@ -202,8 +202,10 @@
+     state: Mutex<State>,
+     more: Condvar,
+     idle: Condvar,
+-    /// Lock-free index of the next work item in the current batch.
+-    next: AtomicUsize,
++    /// Lock-free index of the next unclaimed work item in the current batch.
++    next: AtomicUsize,
++    /// Stops starting additional jobs after a caught panic.
++    cancelled: std::sync::atomic::AtomicBool,
+     /// One batch at a time.
+     turn: Mutex<()>,
+     threads: usize,
+@@ -212,8 +214,10 @@
+ struct State {
+     /// What to do with each number below `count`.
+     work: Option<Work>,
+-    count: usize,
+-    /// Helpers inside a call.
++    count: usize,
++    /// Small bounded chunks amortize contended atomic claims on large batches.
++    grain: usize,
++    /// Helpers inside a call.
+     running: usize,
+     panicked: bool,
+ }
+@@ -225,7 +229,21 @@
+ // `Pool::each` keeps it alive until no helper is inside a call.
+ unsafe impl Send for Work {}
+ 
+-impl Pool {
+-    fn state(&self) -> MutexGuard<'_, State> {
++// Preserve dynamic load balancing: only large batches use chunks, and
++// never claim more than eight work items at once. Small batches retain
++// the original one-item scheduling behavior.
++fn batch_grain(count: usize, threads: usize) -> usize {
++    (count / threads.max(1).saturating_mul(32)).clamp(1, 8)
++}
++
++fn claim(next: &AtomicUsize, count: usize, grain: usize) -> Option<std::ops::Range<usize>> {
++    let start = next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |at| {
++        (at < count).then(|| at.saturating_add(grain).min(count))
++    }).ok()?;
++    Some(start..start.saturating_add(grain).min(count))
++}
++
++impl Pool {
++    fn state(&self) -> MutexGuard<'_, State> {
+         self.state.lock().unwrap_or_else(|e| e.into_inner())
+     }
+@@ -233,4 +251,4 @@
+     fn new(name: &'static str, threads: usize) -> &'static Pool {
+         let pool: &'static Pool = Box::leak(Box::new(Pool {
+-            state: Mutex::new(State { work: None, count: 0, running: 0, panicked: false }),
++            state: Mutex::new(State { work: None, count: 0, grain: 1, running: 0, panicked: false }),
+             more: Condvar::new(),
+@@ -237,6 +255,7 @@
+             idle: Condvar::new(),
+-            next: AtomicUsize::new(0),
+-            turn: Mutex::new(()),
++            next: AtomicUsize::new(0),
++            cancelled: std::sync::atomic::AtomicBool::new(false),
++            turn: Mutex::new(()),
+             threads,
+         }));
+         for i in 1..threads {
+@@ -262,7 +281,8 @@
+                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
+                 continue;
+             };
+-            let count = state.count;
+-            if self.next.load(Ordering::Relaxed) >= count {
++            let count = state.count;
++            let grain = state.grain;
++            if self.cancelled.load(Ordering::Relaxed) || self.next.load(Ordering::Relaxed) >= count {
+                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
+                 continue;
+@@ -270,20 +290,21 @@
+             state.running += 1;
+             drop(state);
+-            let mut panicked = false;
+-            loop {
+-                let i = self.next.fetch_add(1, Ordering::Relaxed);
+-                if i >= count {
+-                    break;
+-                }
+-                let working = crate::timeline::span("a landing's job");
+-                // SAFETY: counted in `running`, so `each` has not returned.
+-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
+-                working.end();
+-                if ran.is_err() {
+-                    panicked = true;
+-                    break;
+-                }
+-            }
++            let mut panicked = false;
++            'batch: while let Some(range) = claim(&self.next, count, grain) {
++                for i in range {
++                    if self.cancelled.load(Ordering::Relaxed) { break 'batch; }
++                    let working = crate::timeline::span("a landing's job");
++                    // SAFETY: counted in `running`, so `each` has not returned.
++                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
++                    working.end();
++                    if ran.is_err() {
++                        panicked = true;
++                        self.cancelled.store(true, Ordering::Relaxed);
++                        self.next.store(count, Ordering::Relaxed);
++                        break 'batch;
++                    }
++                }
++            }
+             priority.keep();
+             state = self.state();
+             state.running -= 1;
+@@ -307,8 +328,10 @@
+         // it does not before no helper is inside `f` and none can enter.
+         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
+         let mut state = self.state();
+-        self.next.store(0, Ordering::Release);
+-        (state.work, state.count, state.panicked) = (Some(work), count, false);
++        let grain = batch_grain(count, self.threads);
++        self.cancelled.store(false, Ordering::Relaxed);
++        self.next.store(0, Ordering::Release);
++        (state.work, state.count, state.grain, state.panicked) = (Some(work), count, grain, false);
+         drop(state);
+         if count > self.threads {
+             self.more.notify_all();
+@@ -315,17 +338,21 @@
+         } else {
+             (1..count).for_each(|_| self.more.notify_one());
+         }
+-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+-            loop {
+-                let i = self.next.fetch_add(1, Ordering::Relaxed);
+-                if i >= count {
+-                    break;
+-                }
+-                f(i);
+-            }
+-        }));
+-        // (After a panic here: nothing more is begun.)
+-        self.next.store(count, Ordering::Relaxed);
++        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            while let Some(range) = claim(&self.next, count, grain) {
++                for i in range {
++                    if self.cancelled.load(Ordering::Relaxed) { return; }
++                    f(i);
++                }
++            }
++        }));
++        // On success, helpers finish their already claimed ranges. On a
++        // panic, stop new calls and still join every active helper before
++        // the borrowed closure can leave scope.
++        if ran.is_err() {
++            self.cancelled.store(true, Ordering::Relaxed);
++            self.next.store(count, Ordering::Relaxed);
++        }
+         let mut state = self.state();
+         state.work = None;
+         // Awake a little while for the helpers' last calls, if that is asked
+@@ -384,7 +411,51 @@
+ /// A piece to land: the copy's number, the title address, its bytes.
+ pub(crate) type Piece = (u64, usize, usize);
+ 
+-/// `pieces` in the order they are landed: by the 64 KiB block of title
++#[cfg(test)]
++mod frontier_batch_tests {
++    use super::*;
++
++    #[test]
++    fn grain_is_bounded_and_keeps_small_batches_dynamic() {
++        assert_eq!(batch_grain(32, 8), 1);
++        assert_eq!(batch_grain(1024, 8), 4);
++        assert_eq!(batch_grain(usize::MAX, 1), 8);
++    }
++
++    #[test]
++    fn concurrent_claims_cover_every_index_exactly_once() {
++        for count in [0, 1, 31, 128, 1023, 4097] {
++            for grain in [1, 2, 4, 8] {
++                let next = AtomicUsize::new(0);
++                let calls: Vec<_> = (0..count).map(|_| AtomicUsize::new(0)).collect();
++                std::thread::scope(|scope| {
++                    for _ in 0..8 {
++                        let next = &next;
++                        let calls = &calls;
++                        scope.spawn(move || {
++                            while let Some(range) = claim(next, count, grain) {
++                                for i in range {
++                                    calls[i].fetch_add(1, Ordering::Relaxed);
++                                }
++                            }
++                        });
++                    }
++                });
++                assert_eq!(next.load(Ordering::Relaxed), count);
++                assert!(calls.iter().all(|n| n.load(Ordering::Relaxed) == 1));
++            }
++        }
++    }
++
++    #[test]
++    fn claim_stops_at_count_without_wrapping() {
++        let next = AtomicUsize::new(usize::MAX - 2);
++        assert_eq!(claim(&next, usize::MAX, 8), Some(usize::MAX - 2..usize::MAX));
++        assert_eq!(claim(&next, usize::MAX, 8), None);
++    }
++}
++
++/// `pieces` in the order they are landed: by the 64 KiB block of title
+ /// memory they lie in, those in one block in the order given (each is
+ /// within one block). Where one copy alone has pieces in a block, those
+ /// that overlap or touch are one piece: a landing's flights declare parts
