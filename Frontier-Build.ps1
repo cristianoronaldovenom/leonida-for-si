@@ -235,6 +235,12 @@ try {
     $rangeHash = (Get-FileHash -LiteralPath $normalizedRange -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedRange)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedRange)
+    $mappingUnionPatch = Join-Path $root 'frontier-patches/windows-mapping-range-union.patch'
+    $normalizedMappingUnion = Join-Path $patchDirectory 'windows-mapping-range-union.patch'
+    [IO.File]::WriteAllText($normalizedMappingUnion, [IO.File]::ReadAllText($mappingUnionPatch).Replace($crlf, $lf), $utf8)
+    $mappingUnionHash = (Get-FileHash -LiteralPath $normalizedMappingUnion -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedMappingUnion)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedMappingUnion)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -288,6 +294,7 @@ try {
         fastSubmitAndMappingPatchSha256 = $fastSubmitHash
         descriptorWorkPatchSha256 = $descriptorHash
         rangeLockPatchSha256 = $rangeHash
+        mappingUnionPatchSha256 = $mappingUnionHash
         nativeQueueExampleSha256 = $queueExampleHash
         warpQueueQualificationPassed = [bool]($Validate -or $ValidateOnly)
         defaultAdapterQueueQualificationPassed = [bool]$GpuSmoke
