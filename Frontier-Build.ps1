@@ -149,6 +149,12 @@ try {
     $allocatorHash = (Get-FileHash -LiteralPath $normalizedAllocator -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedAllocator)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedAllocator)
+    $recordingPatch = Join-Path $root 'frontier-patches/command-recording-scheduler.patch'
+    $normalizedRecording = Join-Path $patchDirectory 'command-recording-scheduler.patch'
+    [IO.File]::WriteAllText($normalizedRecording, [IO.File]::ReadAllText($recordingPatch).Replace($crlf, $lf), $utf8)
+    $recordingHash = (Get-FileHash -LiteralPath $normalizedRecording -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedRecording)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedRecording)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -190,6 +196,7 @@ try {
         nativeExecutionPatchSha256 = $executionHash
         upstreamTestInventoryPatchSha256 = $testHash
         scratchBarrierPatchSha256 = $allocatorHash
+        commandRecordingPatchSha256 = $recordingHash
         toolchain = $toolchain
         binarySha256 = $binaryHash
         workspaceValidationPassed = [bool]($Validate -or $ValidateOnly)
