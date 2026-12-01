@@ -42,7 +42,7 @@ diff --git a/crates/victory-gpu/src/land.rs b/crates/victory-gpu/src/land.rs
 +
 +fn claim(next: &AtomicUsize, count: usize, grain: usize) -> Option<std::ops::Range<usize>> {
 +    let start = next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |at| {
-+        (at < count).then(|| at.saturating_add(grain).min(count))
++        (at < count).then_some(at.saturating_add(grain).min(count))
 +    }).ok()?;
 +    Some(start..start.saturating_add(grain).min(count))
 +}
@@ -189,8 +189,8 @@ diff --git a/crates/victory-gpu/src/land.rs b/crates/victory-gpu/src/land.rs
 +                        let calls = &calls;
 +                        scope.spawn(move || {
 +                            while let Some(range) = claim(next, count, grain) {
-+                                for i in range {
-+                                    calls[i].fetch_add(1, Ordering::Relaxed);
++                                for call in &calls[range] {
++                                    call.fetch_add(1, Ordering::Relaxed);
 +                                }
 +                            }
 +                        });

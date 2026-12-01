@@ -158,6 +158,169 @@ fn input(round: u64, index: usize) -> u32 {
     (index as u32).wrapping_mul(2654435761).wrapping_add(round as u32)
 }
 
+
+const PRESENT_ROUNDS: u64 = 32;
+const SIDE: u32 = 64;
+const PITCH: u32 = SIDE * 4;
+
+fn wait_probe(timeline: &Timeline, target: u64, event: windows::Win32::Foundation::HANDLE) {
+    if target == 0 { return; }
+    // SAFETY: the diagnostic owns the fence and event for the full batch.
+    unsafe {
+        let value = timeline.fence.GetCompletedValue();
+        if value != u64::MAX && value < target {
+            submitted(timeline.fence.SetEventOnCompletion(target, event), "present-ring event");
+            if WaitForSingleObject(event, 30_000) != WAIT_OBJECT_0 {
+                eprintln!("present-ring fence timeout at {target}");
+                std::process::exit(1);
+            }
+        }
+        let value = timeline.fence.GetCompletedValue();
+        if value == u64::MAX || value < target {
+            eprintln!("present-ring fence {value} did not reach {target}");
+            std::process::exit(1);
+        }
+    }
+}
+
+struct PresentSlot {
+    texture: ID3D12Resource,
+    render: Lane,
+    copy: Lane,
+    rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+    prior: u64,
+}
+
+impl PresentSlot {
+    fn new(device: &ID3D12Device, rtv: D3D12_CPU_DESCRIPTOR_HANDLE) -> windows::core::Result<Self> {
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: the RTV heap and resource outlive the command lists.
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(SIDE), Height: SIDE, DepthOrArraySize: 1, MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON, None, &mut texture,
+            )?;
+            let texture = texture.ok_or_else(windows::core::Error::empty)?;
+            device.CreateRenderTargetView(&texture, None, rtv);
+            Ok(Self {
+                texture, render: Lane::new(device, D3D12_COMMAND_LIST_TYPE_DIRECT)?,
+                copy: Lane::new(device, D3D12_COMMAND_LIST_TYPE_DIRECT)?, rtv, prior: 0,
+            })
+        }
+    }
+}
+
+fn rgba(round: u64) -> [u8; 4] {
+    let bits = ((round - 1) % 7 + 1) as u8;
+    [if bits & 1 != 0 { 255 } else { 0 }, if bits & 2 != 0 { 255 } else { 0 },
+        if bits & 4 != 0 { 255 } else { 0 }, 255]
+}
+
+/// Real offscreen two-DIRECT-queue texture handoff. Each slot has private
+/// allocators; the drawing queue waits for the exact previous use before
+/// overwriting the texture. Independent readbacks are checked after draining
+/// the queue so reused slots cannot conceal stale or overwritten frames.
+/// No swap chain, displayed FPS, or title assets are involved.
+fn qualify_present_ring(device: &ID3D12Device) -> anyhow::Result<()> {
+    // SAFETY: dedicated device objects; all resources created before the
+    // first submission. Post-submit errors terminate the diagnostic.
+    unsafe {
+        let render = Timeline::new(device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let copy = Timeline::new(device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let event = Owned::new(CreateEventW(None, false, false, None)?);
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 2, ..Default::default()
+        })?;
+        let base = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+        let stride = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+        let mut slots = [
+            PresentSlot::new(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base })?,
+            PresentSlot::new(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + stride })?,
+        ];
+        let readbacks = (0..PRESENT_ROUNDS).map(|_| {
+            buffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)
+        }).collect::<windows::core::Result<Vec<_>>>()?;
+        let started = std::time::Instant::now();
+        for (i, readback) in readbacks.iter().enumerate() {
+            let round = i as u64 + 1;
+            let slot = &mut slots[i % 2];
+            // Only the render allocator's own earlier execution needs a CPU
+            // wait at this point. The texture dependency is a GPU-side wait.
+            wait_probe(&render, slot.prior, *event);
+            if slot.prior != 0 {
+                submitted(render.queue.Wait(&copy.fence, slot.prior), "render waits previous texture read");
+            }
+            submitted(slot.render.reset(), "render slot reset");
+            slot.render.list.ResourceBarrier(&[crate::host::transition(&slot.texture,
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            let color = rgba(round).map(|v| f32::from(v) / 255.0);
+            slot.render.list.ClearRenderTargetView(slot.rtv, &color, None);
+            slot.render.list.ResourceBarrier(&[crate::host::transition(&slot.texture,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON)]);
+            submitted(slot.render.list.Close(), "render slot close");
+            render.queue.ExecuteCommandLists(&[Some(submitted(slot.render.list.cast::<ID3D12CommandList>(), "render cast"))]);
+            submitted(render.queue.Signal(&render.fence, round), "render signal");
+            // Only reuse the previous copy allocator after its own ticket.
+            wait_probe(&copy, slot.prior, *event);
+            submitted(slot.copy.reset(), "present copy slot reset");
+            slot.copy.list.ResourceBarrier(&[crate::host::transition(&slot.texture,
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            slot.copy.list.CopyTextureRegion(
+                &D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(readback),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: SIDE, Height: SIDE,
+                                Depth: 1, RowPitch: PITCH,
+                            },
+                        },
+                    },
+                },
+                0, 0, 0,
+                &D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&slot.texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                },
+                None,
+            );
+            slot.copy.list.ResourceBarrier(&[crate::host::transition(&slot.texture,
+                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            submitted(slot.copy.list.Close(), "present copy slot close");
+            submitted(copy.queue.Wait(&render.fence, round), "present waits current render");
+            copy.queue.ExecuteCommandLists(&[Some(submitted(slot.copy.list.cast::<ID3D12CommandList>(), "present cast"))]);
+            submitted(copy.queue.Signal(&copy.fence, round), "present copy signal");
+            slot.prior = round;
+        }
+        wait_probe(&render, PRESENT_ROUNDS, *event);
+        wait_probe(&copy, PRESENT_ROUNDS, *event);
+        for (i, readback) in readbacks.iter().enumerate() {
+            let mut ptr = std::ptr::null_mut();
+            submitted(readback.Map(0, None, Some(&mut ptr)), "present-ring readback map");
+            let pixels = std::slice::from_raw_parts(ptr.cast::<[u8; 4]>(), (SIDE * SIDE) as usize);
+            let expected = rgba(i as u64 + 1);
+            let matches = pixels.iter().all(|pixel| *pixel == expected);
+            readback.Unmap(0, None);
+            anyhow::ensure!(matches, "offscreen present-ring texture mismatch in round {}", i+1);
+        }
+        println!("offscreen present ring: {} frames, {} verified pixels, {:.3} ms", PRESENT_ROUNDS,
+            PRESENT_ROUNDS * u64::from(SIDE * SIDE), started.elapsed().as_secs_f64() * 1000.0);
+    }
+    Ok(())
+}
+
 /// Runs real COPY -> COMPUTE -> DIRECT commands on a separate D3D12 device.
 /// With warp=true the adapter must be software WARP; the default adapter is
 /// not necessarily hardware. Intended only for the standalone diagnostic.
@@ -236,6 +399,7 @@ pub fn frontier_queue_smoke(warp: bool) -> anyhow::Result<usize> {
         }
         for slot in &mut slots { slot.retire(lanes, *event); }
         println!("native queue window={WINDOW}, rounds={ROUNDS}, elapsed_ms={:.3}", started.elapsed().as_secs_f64() * 1000.0);
+        qualify_present_ring(&device)?;
         Ok(WORDS * ROUNDS as usize)
     }
 }
