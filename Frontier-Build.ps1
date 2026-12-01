@@ -173,6 +173,12 @@ try {
     [IO.File]::WriteAllText($queueExample, [IO.File]::ReadAllText((Join-Path $root 'frontier-v2/queue_smoke.rs')).Replace($crlf, $lf), $utf8)
     $queueModuleHash = (Get-FileHash -LiteralPath $queueModule -Algorithm SHA256).Hash
     $queueExampleHash = (Get-FileHash -LiteralPath $queueExample -Algorithm SHA256).Hash
+    $backPoolPatch = Join-Path $root 'frontier-patches/backing-list-pool.patch'
+    $normalizedBackPool = Join-Path $patchDirectory 'backing-list-pool.patch'
+    [IO.File]::WriteAllText($normalizedBackPool, [IO.File]::ReadAllText($backPoolPatch).Replace($crlf, $lf), $utf8)
+    $backPoolHash = (Get-FileHash -LiteralPath $normalizedBackPool -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedBackPool)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedBackPool)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -219,6 +225,7 @@ try {
         commandRecordingPatchSha256 = $recordingHash
         shaderBarrierFixtureSha256 = $shaderFixtureHash
         nativeQueuePatchSha256 = $queuesPatchHash
+        backingListPoolPatchSha256 = $backPoolHash
         nativeQueueModuleSha256 = $queueModuleHash
         nativeQueueExampleSha256 = $queueExampleHash
         warpQueueQualificationPassed = [bool]($Validate -or $ValidateOnly)
