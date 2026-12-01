@@ -1,0 +1,214 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -15263,7 +15263,9 @@
+         ran: ID3D12Fence,
+         /// At `at` once the main queue has drawn the frame into `from`.
+-        drawn: ID3D12Fence,
+-        at: u64,
+-        from: ID3D12Resource,
++        drawn: ID3D12Fence,
++        at: u64,
++        // The same slot's previous copy, not the immediately previous frame.
++        reuse_after: u64,
++        from: ID3D12Resource,
+     }
+ 
+@@ -15573,7 +15575,25 @@
+     }
+ 
+-    /// The stand-in's bytes into the back buffer, on the swap chain's queue, once the main
+-    /// queue has drawn them.
+-    fn copy_in(chain: &IDXGISwapChain3, c: &Copy) -> windows::core::Result<()> {
++    // A completed fence needs no blocking Win32 call. Device loss must
++    // never be mistaken for a successful completion.
++    fn wait_slot(fence: &ID3D12Fence, target: u64, context: &str) -> windows::core::Result<()> {
++        if target == 0 { return Ok(()); }
++        // SAFETY: a live D3D12 fence; a null event requests a CPU wait.
++        unsafe {
++            let mut done = fence.GetCompletedValue();
++            if done != u64::MAX && done < target {
++                fence.SetEventOnCompletion(target, HANDLE::default())?;
++                done = fence.GetCompletedValue();
++            }
++            if !super::fence_reached(done, target) {
++                super::fail(format_args!("{}", super::fence_short(context, done, target)));
++            }
++        }
++        Ok(())
++    }
++
++    /// The stand-in's bytes into the back buffer, on the swap chain's queue, once the main
++    /// queue has drawn them.
++    fn copy_in(chain: &IDXGISwapChain3, c: &Copy) -> windows::core::Result<()> {
+         // SAFETY: the queue, its allocator and list are this thread's now; the stand-in is not
+         // drawn into again before this present has returned.
+@@ -15581,13 +15601,7 @@
+             // (The card waits, not this thread.)
+             c.queue.Wait(&c.drawn, c.at)?;
+-            // The list before this one has run: its allocator can be used again. (No handle:
+-            // the call returns when the value is reached.)
+-            if c.at > 1 {
+-                c.ran.SetEventOnCompletion(c.at - 1, HANDLE::default())?;
+-                let completed = c.ran.GetCompletedValue();
+-                if !super::fence_reached(completed, c.at - 1) {
+-                    super::fail(format_args!("{}", super::fence_short("present allocator reuse", completed, c.at - 1)));
+-                }
+-            }
++            // Reuse only this slot, allowing the preceding frame's copy
++            // to remain in flight. No allocator is reset prematurely.
++            wait_slot(&c.ran, c.reuse_after, "present allocator reuse")?;
+             c.allocator.Reset()?;
+             c.list.Reset(&c.allocator, None)?;
+@@ -15692,11 +15706,11 @@
+     /// The swap chain's own queue, and the textures frames are drawn into in place of its back
+     /// buffers (`VICTORY_PRESENT_QUEUE=1`).
+-    pub(super) struct Own {
+-        pub(super) queue: ID3D12CommandQueue,
+-        allocator: ID3D12CommandAllocator,
+-        list: ID3D12GraphicsCommandList,
+-        ran: ID3D12Fence,
+-        drawn: ID3D12Fence,
+-        at: u64,
++    pub(super) struct Own {
++        pub(super) queue: ID3D12CommandQueue,
++        slots: [(ID3D12CommandAllocator, ID3D12GraphicsCommandList); 2],
++        last_use: [u64; 2],
++        ran: ID3D12Fence,
++        drawn: ID3D12Fence,
++        at: u64,
+         /// Two, taken in turn: the one a present is copying from is not the one drawn into.
+         stand_ins: Vec<ID3D12Resource>,
+@@ -15713,11 +15727,14 @@
+                     ..Default::default()
+                 })?;
+-                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+-                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+-                list.Close()?;
+-                Ok(Own {
+-                    queue,
+-                    allocator,
+-                    list,
++                let make_slot = || -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
++                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
++                    let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
++                    list.Close()?;
++                    Ok((allocator, list))
++                };
++                Ok(Own {
++                    queue,
++                    slots: [make_slot()?, make_slot()?],
++                    last_use: [0; 2],
+                     ran: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                     drawn: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+@@ -15730,9 +15747,19 @@
+         }
+ 
+-        /// The texture this frame is drawn into (after [`wait`]), in the state a back buffer
+-        /// has between presents.
+-        pub(super) fn stand_in(&mut self, device: &ID3D12Device, width: u32, height: u32, format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+-            if self.made_for != (width, height, format) || self.stand_ins.len() != 2 {
+-                self.stand_ins.clear();
++        /// Drain only at resize or teardown, after the CPU present worker
++        /// has handed all of its GPU commands to the queue.
++        pub(super) fn finish(&self) {
++            if let Err(e) = wait_slot(&self.ran, self.at, "present queue drain") {
++                super::fail(format_args!("present queue drain failed: {e}"));
++            }
++        }
++
++        /// The texture this frame is drawn into (after [`wait`]), in the state a back buffer
++        /// has between presents.
++        pub(super) fn stand_in(&mut self, device: &ID3D12Device, main: &ID3D12CommandQueue, width: u32, height: u32, format: DXGI_FORMAT) -> Option<ID3D12Resource> {
++            if self.made_for != (width, height, format) || self.stand_ins.len() != 2 {
++                self.finish();
++                self.stand_ins.clear();
++                self.last_use = [0; 2];
+                 let desc = D3D12_RESOURCE_DESC {
+                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+@@ -15771,6 +15798,22 @@
+                 tracing::info!(width, height, format = format.0, "the swap chain has a queue of its own: frames are drawn into stand-ins and copied to it there (VICTORY_PRESENT_QUEUE=1)");
+             }
+-            self.turn = (self.turn + 1) % 2;
+-            Some(self.stand_ins[self.turn].clone())
++            self.turn = (self.turn + 1) % 2;
++            // The prior present worker may have returned on the CPU before
++            // its GPU copy finished. Wait on the drawing queue, not the CPU,
++            // before recording a new use of this exact texture.
++            let previous = self.last_use[self.turn];
++            if previous != 0 {
++                // SAFETY: both queues and their shared fence are live.
++                unsafe {
++                    let done = self.ran.GetCompletedValue();
++                    if done == u64::MAX {
++                        super::fail(format_args!("{}", super::fence_short("present stand-in reuse", done, previous)));
++                    }
++                    if done < previous && let Err(e) = main.Wait(&self.ran, previous) {
++                        super::fail(format_args!("present stand-in GPU wait failed: {e}"));
++                    }
++                }
++            }
++            Some(self.stand_ins[self.turn].clone())
+         }
+ 
+@@ -15778,6 +15821,10 @@
+         /// copied to `chain`'s back buffer and presented, by the thread.
+         pub(super) fn hand(&mut self, main: &ID3D12CommandQueue, chain: &IDXGISwapChain3, from: &ID3D12Resource, tearing: bool, frame: u64) {
+-            self.at += 1;
+-            // SAFETY: a fence of ours, after the frame's lists on the main queue.
++            let Some(at) = self.at.checked_add(1).filter(|&at| at != u64::MAX) else {
++                super::fail(format_args!("present fence timeline exhausted"));
++            };
++            self.at = at;
++            let reuse_after = std::mem::replace(&mut self.last_use[self.turn], at);
++            // SAFETY: a fence of ours, after the frame's lists on the main queue.
+             if let Err(e) = unsafe { main.Signal(&self.drawn, self.at) } {
+                 super::fail(format_args!("present frame {frame}: drawing fence signal failed: {e}"));
+@@ -15789,9 +15836,10 @@
+                 copy: Some(Copy {
+                     queue: self.queue.clone(),
+-                    allocator: self.allocator.clone(),
+-                    list: self.list.clone(),
+-                    ran: self.ran.clone(),
+-                    drawn: self.drawn.clone(),
+-                    at: self.at,
++                    allocator: self.slots[self.turn].0.clone(),
++                    list: self.slots[self.turn].1.clone(),
++                    ran: self.ran.clone(),
++                    drawn: self.drawn.clone(),
++                    at: self.at,
++                    reuse_after,
+                     from: from.clone(),
+                 }),
+@@ -16840,7 +16888,10 @@
+         }
+         if (p.width, p.height, p.format) != (width, height, format) {
+-            // Presents sent ahead hold back buffers until they have run.
+-            settle_now(WHY_SYNC);
+-            crate::streamline::resizing();
++            // Presents sent ahead hold back buffers until they have run.
++            settle_now(WHY_SYNC);
++            if let Some(own) = &p.own {
++                own.finish();
++            }
++            crate::streamline::resizing();
+             crate::streamline::fsr::resizing();
+             let resized = retry.attempt(Instant::now(), || {
+@@ -16899,5 +16950,5 @@
+             // buffer on that queue.)
+             let back = match p.own.as_mut() {
+-                Some(own) => own.stand_in(&self.device, width, height, format)?,
++                Some(own) => own.stand_in(&self.device, &self.queue, width, height, format)?,
+                 None => {
+                     let index = p.swap_chain.GetCurrentBackBufferIndex();
+@@ -17246,5 +17297,9 @@
+             present_aside::wait();
+         }
+-        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = Presentation::default();
++        let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(own) = presentation.presenter.as_ref().and_then(|p| p.own.as_ref()) {
++            own.finish();
++        }
++        *presentation = Presentation::default();
+     }
+ 

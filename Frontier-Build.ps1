@@ -270,6 +270,12 @@ try {
     $batchHash = (Get-FileHash -LiteralPath $normalizedBatch -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedBatch)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedBatch)
+    $presentRingPatch = Join-Path $root 'frontier-patches/present-slot-ring.patch'
+    $normalizedPresentRing = Join-Path $patchDirectory 'present-slot-ring.patch'
+    [IO.File]::WriteAllText($normalizedPresentRing, [IO.File]::ReadAllText($presentRingPatch).Replace($crlf, $lf), $utf8)
+    $presentRingHash = (Get-FileHash -LiteralPath $normalizedPresentRing -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedPresentRing)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedPresentRing)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -302,6 +308,7 @@ try {
         upstreamCommit = $pin
         sendPoolProductionPatchSha256 = $sendPoolHash
         frameWorkerBatchingPatchSha256 = $batchHash
+        presentSlotRingPatchSha256 = $presentRingHash
         engineOverlaySha256 = $overlayHash
         upstreamLintPatchSha256 = $lintPatchHash
         renderQueuePatchSha256 = $renderPatchHash
