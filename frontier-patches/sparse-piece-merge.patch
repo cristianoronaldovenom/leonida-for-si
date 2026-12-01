@@ -1,0 +1,98 @@
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -1470,12 +1470,55 @@
+     (lo & !15, hi.next_multiple_of(16))
+ }
+ 
+-/// Pieces of `ranges` as sorted disjoint runs (`from`/`to` are piece-aligned
+-/// bounds, unused by sync rehash passes).
+-fn card_piece_runs_of(start: usize, len: usize, ranges: &[(usize, usize)]) -> Vec<CardSpan> {
+-    if ranges.is_empty() || len == 0 {
+-        return Vec::new();
+-    }
++// Dirty ranges from card_dirty are already joined and ordered. Merge
++// their piece intervals directly, without zeroing and scanning a bitmap
++// sized to the entire GPU buffer. Unordered callers retain the bitmap
++// implementation, including its behavior for clipped/degenerate ranges.
++fn sorted_card_piece_runs(start: usize, len: usize, ranges: &[(usize, usize)]) -> Option<Vec<CardSpan>> {
++    if ranges.is_empty() || len == 0 { return Some(Vec::new()); }
++    let first_base = start / PIECE;
++    let skew = (start % PIECE) as u32;
++    let mut out = Vec::new();
++    let mut active: Option<(usize, usize)> = None;
++    let mut previous = 0;
++    let emit = |out: &mut Vec<CardSpan>, lo: usize, hi: usize| {
++        let (from, _) = piece_at(start, len, lo);
++        let (_, to) = piece_at(start, len, hi - 1);
++        out.push(CardSpan { from: from as u32, to: to as u32, first: lo as u32,
++            pieces: (hi - lo) as u32, skew });
++    };
++    for &(a, b) in ranges {
++        let to = b.min(len);
++        if to == 0 { continue; }
++        let from = a.min(to - 1);
++        let lo = (start + from) / PIECE - first_base;
++        let hi = (start + to - 1) / PIECE - first_base + 1;
++        if lo < previous { return None; }
++        previous = lo;
++        active = match active {
++            Some((s, e)) if lo <= e => Some((s, e.max(hi))),
++            Some((s, e)) => {
++                emit(&mut out, s, e);
++                Some((lo, hi))
++            }
++            None => Some((lo, hi)),
++        };
++    }
++    if let Some((s, e)) = active { emit(&mut out, s, e); }
++    Some(out)
++}
++
++/// Pieces of `ranges` as sorted disjoint runs (`from`/`to` are piece-aligned
++/// bounds, unused by sync rehash passes).
++fn card_piece_runs_of(start: usize, len: usize, ranges: &[(usize, usize)]) -> Vec<CardSpan> {
++    sorted_card_piece_runs(start, len, ranges)
++        .unwrap_or_else(|| bitmap_card_piece_runs(start, len, ranges))
++}
++
++fn bitmap_card_piece_runs(start: usize, len: usize, ranges: &[(usize, usize)]) -> Vec<CardSpan> {
++    if ranges.is_empty() || len == 0 {
++        return Vec::new();
++    }
+     let first_base = start / PIECE;
+     let total_pieces = (start + len - 1) / PIECE - first_base + 1;
+     let words = total_pieces.div_ceil(64);
+@@ -1582,7 +1625,31 @@
+     use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_piece_runs_of, card_span_of, joined, joined_piece_runs};
+ 
+     #[test]
+-    fn card_piece_runs_bitset_matches_joined_piece_runs() {
++    fn ordered_piece_merge_matches_bitmap_including_bounds() {
++        for start in [0, 1, PIECE - 1, 0x1000_1234] {
++            for len in [1, PIECE + 3, PIECE * 128 + 17, PIECE * 1024] {
++                let mut ranges = Vec::new();
++                for i in 0..128 {
++                    let a = (i * 73_171) % len;
++                    let b = a.saturating_add((i * 1231) % (PIECE * 3) + 1);
++                    ranges.push((a, b));
++                }
++                ranges.sort_unstable();
++                assert_eq!(super::sorted_card_piece_runs(start, len, &ranges).unwrap(),
++                    super::bitmap_card_piece_runs(start, len, &ranges));
++                ranges.reverse();
++                assert_eq!(card_piece_runs_of(start, len, &ranges),
++                    super::bitmap_card_piece_runs(start, len, &ranges));
++            }
++        }
++        let ranges = [(0, 0), (PIECE * 3, PIECE * 3 + 1), (0, 1)];
++        assert!(super::sorted_card_piece_runs(0, PIECE * 4, &ranges).is_none());
++        assert_eq!(card_piece_runs_of(0, PIECE * 4, &ranges),
++            super::bitmap_card_piece_runs(0, PIECE * 4, &ranges));
++    }
++
++    #[test]
++    fn card_piece_runs_bitset_matches_joined_piece_runs() {
+         let check = |start: usize, len: usize, ranges: &[(usize, usize)]| {
+             let want: Vec<(u32, u32)> = joined_piece_runs(
+                 ranges
