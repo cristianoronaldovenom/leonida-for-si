@@ -300,6 +300,12 @@ try {
     $earlyCopyHash = (Get-FileHash -LiteralPath $normalizedEarlyCopy -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedEarlyCopy)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedEarlyCopy)
+    $pipelineIsolationPatch = Join-Path $root 'frontier-patches/pipeline-isolation.patch'
+    $normalizedPipelineIsolation = Join-Path $patchDirectory 'pipeline-isolation.patch'
+    [IO.File]::WriteAllText($normalizedPipelineIsolation, [IO.File]::ReadAllText($pipelineIsolationPatch).Replace($crlf, $lf), $utf8)
+    $pipelineIsolationHash = (Get-FileHash -LiteralPath $normalizedPipelineIsolation -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedPipelineIsolation)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedPipelineIsolation)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -337,6 +343,7 @@ try {
         sparsePieceMergePatchSha256 = $pieceMergeHash
         defaultUploadFastpathPatchSha256 = $uploadFastHash
         earlyCopyHandoffPatchSha256 = $earlyCopyHash
+        pipelineIsolationPatchSha256 = $pipelineIsolationHash
         engineOverlaySha256 = $overlayHash
         upstreamLintPatchSha256 = $lintPatchHash
         renderQueuePatchSha256 = $renderPatchHash
