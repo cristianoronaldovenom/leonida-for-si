@@ -1,0 +1,5 @@
+# Independent queue scheduler
+
+This module is original, standalone source; it does not require the blocked upstream repository or title data. It implements per-queue native fence tickets, read/write hazard dependencies, explicit dependencies, bounded in-flight admission and resource-generation handles. It rejects stale handles and device-loss sentinel values and poisons on any ambiguous backend submission failure. The scheduler is single-owner and does not reorder commands or infer undeclared accesses. Backends must retain command lists, allocators, descriptors and resources until actual native fence completion, declare every aliased resource with a common identity, and perform appropriate resource state transitions. This is not an Xbox compatibility layer or a replacement renderer.
+
+The test checks cross-queue hazards against a transitive dependency oracle for 4,000 deterministic randomized submissions, plus admission, retirement and failure handling. The standalone CI job does not check out upstream. Actual integration and measured gameplay improvements remain unverified.

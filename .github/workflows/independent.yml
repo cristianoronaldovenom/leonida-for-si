@@ -1,0 +1,23 @@
+name: Independent execution engine
+on:
+  push:
+    branches: [main, pc-compatibility-upgrade]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scheduler:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+          persist-credentials: false
+      - run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic frontier-independent/scheduler-test.cpp -o /tmp/scheduler-test
+          /tmp/scheduler-test
+          python3 frontier-display-qualify.py --self-test
+      - run: |
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer frontier-independent/scheduler-test.cpp -o /tmp/scheduler-sanitized
+          /tmp/scheduler-sanitized
