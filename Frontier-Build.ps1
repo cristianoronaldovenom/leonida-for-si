@@ -294,6 +294,12 @@ try {
     $uploadFastHash = (Get-FileHash -LiteralPath $normalizedUploadFast -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedUploadFast)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedUploadFast)
+    $earlyCopyPatch = Join-Path $root 'frontier-patches/early-copy-handoff.patch'
+    $normalizedEarlyCopy = Join-Path $patchDirectory 'early-copy-handoff.patch'
+    [IO.File]::WriteAllText($normalizedEarlyCopy, [IO.File]::ReadAllText($earlyCopyPatch).Replace($crlf, $lf), $utf8)
+    $earlyCopyHash = (Get-FileHash -LiteralPath $normalizedEarlyCopy -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedEarlyCopy)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedEarlyCopy)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -330,6 +336,7 @@ try {
         textureStreamRegistryPatchSha256 = $streamRegistryHash
         sparsePieceMergePatchSha256 = $pieceMergeHash
         defaultUploadFastpathPatchSha256 = $uploadFastHash
+        earlyCopyHandoffPatchSha256 = $earlyCopyHash
         engineOverlaySha256 = $overlayHash
         upstreamLintPatchSha256 = $lintPatchHash
         renderQueuePatchSha256 = $renderPatchHash

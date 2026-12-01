@@ -1,0 +1,7 @@
+# Producer-side COPY handoff
+
+Experimental opt-in `FRONTIER_COPY_EARLY=1` with the existing split submission and upload queue settings. Previously the sender submitted COPY and immediately queued DIRECT's wait while recording the upload prelude. The producer now starts COPY after the private upload snapshot is complete, before publishing the handoff. The sender attaches its exact ticket at the original DIRECT position. The snapshot is immutable, only a private VRAM bounce is written, and the existing active-byte and pressure limits still apply. No guest graphics/compute commands are reordered.
+
+A pending copy owns the fence, slot and source reference; an abandoned handoff waits for COPY before recycling the slot. Normal attachment retains the slot until DIRECT retirement as before. Diagnostics with upload checking use the original staging path. The fallback remains available before any COPY submission. Driver/device failure is not treated as completion. The interval counters expose submissions, tickets already complete at attachment (including one-stage callers) and abandoned transfers.
+
+This is a live pipeline change, not full general-purpose guest async compute. It can trade producer CPU work or PCIe contention for lower sender latency. No FPS, memory or production qualification is implied until paired physical tests pass. An independent audio test now uses the same shared-heap serialization lock as the other heap tests, addressing the observed intermittent allocation test failure without skipping tests.
