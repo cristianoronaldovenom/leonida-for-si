@@ -161,6 +161,18 @@ try {
     $shaderFixtureHash = (Get-FileHash -LiteralPath $normalizedShaderFixture -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedShaderFixture)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedShaderFixture)
+    $queuesPatch = Join-Path $root 'frontier-patches/native-queue-qualification.patch'
+    $normalizedQueues = Join-Path $patchDirectory 'native-queue-qualification.patch'
+    [IO.File]::WriteAllText($normalizedQueues, [IO.File]::ReadAllText($queuesPatch).Replace($crlf, $lf), $utf8)
+    $queuesPatchHash = (Get-FileHash -LiteralPath $normalizedQueues -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedQueues)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedQueues)
+    $queueModule = Join-Path $worktree 'crates/victory-gpu/src/frontier_queues.rs'
+    $queueExample = Join-Path $worktree 'crates/victory-gpu/examples/frontier_queue_smoke.rs'
+    [IO.File]::WriteAllText($queueModule, [IO.File]::ReadAllText((Join-Path $root 'frontier-v2/native_queues.rs')).Replace($crlf, $lf), $utf8)
+    [IO.File]::WriteAllText($queueExample, [IO.File]::ReadAllText((Join-Path $root 'frontier-v2/queue_smoke.rs')).Replace($crlf, $lf), $utf8)
+    $queueModuleHash = (Get-FileHash -LiteralPath $queueModule -Algorithm SHA256).Hash
+    $queueExampleHash = (Get-FileHash -LiteralPath $queueExample -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -173,6 +185,7 @@ try {
     if ($Validate -or $ValidateOnly) {
         Invoke-Checked $cargo ($common + @('clippy','--workspace','--all-targets','--locked') + $destination + @('--','-D','warnings'))
         Invoke-Checked $cargo ($common + @('clippy','--workspace','--all-targets','--all-features','--locked') + $destination + @('--','-D','warnings'))
+        Invoke-Checked $cargo ($common + @('run','--locked','-p','victory-gpu','--example','frontier_queue_smoke') + $destination + @('--','--warp'))
         Invoke-Checked $cargo ($common + @('test','--workspace','--locked') + $destination)
     }
     $binaryHash = $null
@@ -183,6 +196,7 @@ try {
     Invoke-Checked $exe @('--help')
     if ($GpuSmoke) {
         Invoke-Checked $cargo ($common + @('run','--release','--locked','-p','victory-gpu','--example','list_memory') + $destination + @('--','--smoke'))
+        Invoke-Checked $cargo ($common + @('run','--release','--locked','-p','victory-gpu','--example','frontier_queue_smoke') + $destination)
     }
     $binaryHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
     }
@@ -204,6 +218,11 @@ try {
         scratchBarrierPatchSha256 = $allocatorHash
         commandRecordingPatchSha256 = $recordingHash
         shaderBarrierFixtureSha256 = $shaderFixtureHash
+        nativeQueuePatchSha256 = $queuesPatchHash
+        nativeQueueModuleSha256 = $queueModuleHash
+        nativeQueueExampleSha256 = $queueExampleHash
+        warpQueueQualificationPassed = [bool]($Validate -or $ValidateOnly)
+        defaultAdapterQueueQualificationPassed = [bool]$GpuSmoke
         toolchain = $toolchain
         binarySha256 = $binaryHash
         workspaceValidationPassed = [bool]($Validate -or $ValidateOnly)
