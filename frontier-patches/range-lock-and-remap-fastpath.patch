@@ -1,0 +1,303 @@
+diff --git a/crates/victory-gpu/src/rangelock.rs b/crates/victory-gpu/src/rangelock.rs
+--- a/crates/victory-gpu/src/rangelock.rs
++++ b/crates/victory-gpu/src/rangelock.rs
+@@ -33,10 +33,50 @@
+     /// The writer's ranges, sorted and apart, from when it asks to when it
+     /// is done; empty when there is none.
+     writing: Vec<Range>,
+-    /// Ranges held by readers, with their tickets.
+-    reading: Vec<(Range, u64)>,
+-    next: u64,
+-}
++    reading: Readers,
++    // Existing readers overlapping the waiting writer. No new overlapping
++    // reader may enter after writing has been published.
++    blocking: usize,
++}
++
++// Compact active table with a recyclable handle per reader. Removal and
++// insertion are O(1), without per-read allocations after the high-water
++// mark. A live guard uniquely owns its handle until drop.
++struct Readers {
++    active: Vec<(Range, usize)>,
++    slots: Vec<usize>,
++    free: usize,
++}
++impl Readers {
++    const fn new() -> Self {
++        Self { active: Vec::new(), slots: Vec::new(), free: usize::MAX }
++    }
++    fn insert(&mut self, range: Range) -> usize {
++        let id = if self.free == usize::MAX {
++            let id = self.slots.len();
++            self.slots.push(0);
++            id
++        } else {
++            let id = self.free;
++            self.free = self.slots[id];
++            id
++        };
++        self.slots[id] = self.active.len();
++        self.active.push((range, id));
++        id
++    }
++    fn remove(&mut self, id: usize) -> Range {
++        let pos = self.slots[id];
++        let (range, removed) = self.active.swap_remove(pos);
++        debug_assert_eq!(removed, id);
++        if let Some(&(_, moved)) = self.active.get(pos) {
++            self.slots[moved] = pos;
++        }
++        self.slots[id] = self.free;
++        self.free = id;
++        range
++    }
++}
+ 
+ fn meets(a: Range, b: Range) -> bool {
+     a.0 < b.1 && b.0 < a.1
+@@ -71,7 +111,7 @@
+ impl RangeLock {
+     pub(crate) const fn new() -> Self {
+         RangeLock {
+-            state: Mutex::new(State { writing: Vec::new(), reading: Vec::new(), next: 0 }),
++            state: Mutex::new(State { writing: Vec::new(), reading: Readers::new(), blocking: 0 }),
+             changed: Condvar::new(),
+             writer: Mutex::new(()),
+         }
+@@ -103,9 +143,7 @@
+     }
+ 
+     fn enter(&self, mut s: MutexGuard<'_, State>, r: Range) -> RangeRead<'_> {
+-        let ticket = s.next;
+-        s.next += 1;
+-        s.reading.push((r, ticket));
++        let ticket = s.reading.insert(r);
+         RangeRead { lock: self, ticket }
+     }
+ 
+@@ -117,7 +155,8 @@
+         let mut s = self.state();
+         debug_assert!(s.writing.is_empty());
+         s.writing = ranges;
+-        while s.reading.iter().any(|&(r, _)| meets_any(&s.writing, r)) {
++        s.blocking = s.reading.active.iter().filter(|&&(r, _)| meets_any(&s.writing, r)).count();
++        while s.blocking != 0 {
+             s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+         }
+         drop(s);
+@@ -127,13 +166,13 @@
+     /// Readers holding a range now (for tests and counts).
+     #[cfg(test)]
+     fn readers(&self) -> usize {
+-        self.state().reading.len()
++        self.state().reading.active.len()
+     }
+ }
+ 
+ pub(crate) struct RangeRead<'a> {
+     lock: &'a RangeLock,
+-    ticket: u64,
++    ticket: usize,
+ }
+ 
+ impl Drop for RangeRead<'_> {
+@@ -142,12 +181,13 @@
+         // Only a writer waits for readers. An unrelated reader cannot make
+         // that writer's predicate true, so don't wake it (or the readers
+         // waiting behind it) for traffic outside its ranges.
+-        let wake = if let Some(i) = s.reading.iter().position(|&(_, t)| t == self.ticket) {
+-            let (r, _) = s.reading.swap_remove(i);
+-            meets_any(&s.writing, r)
+-        } else {
+-            false
+-        };
++        let r = s.reading.remove(self.ticket);
++        let wake = if meets_any(&s.writing, r) {
++            s.blocking -= 1;
++            s.blocking == 0
++        } else {
++            false
++        };
+         drop(s);
+         if wake {
+             self.lock.changed.notify_all();
+@@ -162,7 +202,11 @@
+ 
+ impl Drop for RangeWrite<'_> {
+     fn drop(&mut self) {
+-        self.lock.state().writing.clear();
++        {
++            let mut state = self.lock.state();
++            debug_assert_eq!(state.blocking, 0);
++            state.writing.clear();
++        }
+         self.lock.changed.notify_all();
+         // `_writer` goes after this: the next writer begins.
+     }
+@@ -176,7 +220,57 @@
+     use std::time::{Duration, Instant};
+ 
+     #[test]
+-    fn ranges_are_joined_sorted_and_apart() {
++    fn reader_handles_recycle_and_survive_swap_removal() {
++        let mut readers = Readers::new();
++        let ids: Vec<_> = (0..4096).map(|i| readers.insert((i, i + 1))).collect();
++        for i in (0..4096).step_by(2) {
++            assert_eq!(readers.remove(ids[i]), (i, i + 1));
++        }
++        let reused: Vec<_> = (0..2048).map(|i| readers.insert((8192 + i, 8193 + i))).collect();
++        assert_eq!(readers.slots.len(), 4096);
++        for i in (1..4096).step_by(2).rev() {
++            assert_eq!(readers.remove(ids[i]), (i, i + 1));
++        }
++        for (i, id) in reused.into_iter().enumerate() {
++            assert_eq!(readers.remove(id), (8192 + i, 8193 + i));
++        }
++        assert!(readers.active.is_empty());
++    }
++
++    #[test]
++    fn only_last_conflicting_reader_unblocks_writer() {
++        let lock = RangeLock::new();
++        let a = lock.read((10, 20));
++        let b = lock.read((15, 25));
++        let apart = lock.read((40, 50));
++        std::thread::scope(|scope| {
++            let (send, recv) = std::sync::mpsc::channel();
++            let lock_ref = &lock;
++            scope.spawn(move || {
++                let _held = lock_ref.write(&[(12, 22)]);
++                send.send(()).unwrap();
++            });
++            let started = Instant::now();
++            while lock.state().writing.is_empty() {
++                assert!(started.elapsed() < Duration::from_secs(5));
++                std::thread::yield_now();
++            }
++            assert_eq!(lock.state().blocking, 2);
++            drop(apart);
++            assert_eq!(lock.state().blocking, 2);
++            drop(a);
++            assert_eq!(lock.state().blocking, 1);
++            assert!(recv.try_recv().is_err());
++            assert!(lock.try_read((18, 19)).is_none());
++            assert!(lock.try_read((50, 60)).is_some());
++            drop(b);
++            recv.recv_timeout(Duration::from_secs(5)).unwrap();
++        });
++        assert_eq!(lock.readers(), 0);
++    }
++
++    #[test]
++    fn ranges_are_joined_sorted_and_apart() {
+         assert_eq!(joined(&[(10, 20), (0, 5), (5, 7), (15, 30), (40, 40)]), vec![(0, 7), (10, 30)]);
+         assert!(meets((0, 10), (9, 11)) && !meets((0, 10), (10, 11)));
+     }
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -2097,7 +2097,17 @@
+     }
+ }
+ 
+-/// Maps `n` pages at `address`, in place of what is mapped there; null
++// Called under Physical, then the page table's read lock (the existing
++// lock order). This examines metadata only, never guest virtual bytes.
++fn same_mapping(physical: &Physical, base: usize, pages: &[usize]) -> bool {
++    if pages.is_empty() || !remap_same() { return false; }
++    let table = page_table();
++    pages.iter().enumerate().all(|(i, page)| {
++        table.pages.get(page).is_some_and(|slice| physical.shows(base + i * PAGE, slice))
++    })
++}
++
++/// Maps `n` pages at `address`, in place of what is mapped there; null
+ /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
+ pub extern "system" fn XMemMapPhysicalPages(
+     address: *mut c_void,
+@@ -2110,8 +2120,10 @@
+ /// [`XMemMapPhysicalPages`]; `lazy`: views are mapped on the host when first
+ /// touched ([`lazy_views`], [`soft_views`]).
+ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) -> *mut c_void {
+-    let base = address as usize;
+-    // Read before any lock is taken: a fault in title memory may wait for
++    let base = address as usize;
++    let Some(len) = n.checked_mul(PAGE) else { return std::ptr::null_mut(); };
++    if base.checked_add(len).is_none() { return std::ptr::null_mut(); }
++    // Read before any lock is taken: a fault in title memory may wait for
+     // the mapping call that holds them.
+     // SAFETY: the title passes `n` page numbers, or null.
+     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+@@ -2122,32 +2134,32 @@
+     }
+     let mut costed = Costed::begin(Some(n));
+     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
+-    let _busy = Busy::begin();
+-    // Until the pages are mapped again: `unmap` takes whole views away and
++    let _busy = Busy::begin();
++    // Common no-op remaps need no exclusive address-range protection.
++    // Physical serializes actual mapping changes. If it is not identical,
++    // drop it before taking the remap lock, then recheck under both locks.
++    if pages.as_ref().is_some_and(|pages| same_mapping(&physical(), base, pages)) {
++        remap_saved(n);
++        return address;
++    }
++    // Until the pages are mapped again: `unmap` takes whole views away and
+     // maps what stays of them again, and a mapped view is a reservation
+     // until it is committed. A read of title memory in place must not fall
+     // into that gap (`victory_gpu::title_memory_remapping`). Taken before
+     // the views, as everywhere: a reader that holds it may fault into a
+     // lazy view and need the views to make it real ([`materialize`]).
+-    let (_changing, mut physical) = remapping_and_views(&[(base, n * PAGE)]);
++    let (_changing, mut physical) = remapping_and_views(&[(base, len)]);
+     if let Some(costed) = &mut costed {
+         costed.waited = costed.started.elapsed().as_nanos() as u64;
+     }
+     // Pages that show the pages asked for already, at these addresses:
+     // nothing to do (`VICTORY_REMAP_SAME`).
+-    if let Some(pages) = &pages
+-        && n > 0
+-        && remap_same()
+-        && {
+-            let table = page_table();
+-            pages.iter().enumerate().all(|(i, page)| table.pages.get(page).is_some_and(|slice| physical.shows(base + i * PAGE, slice)))
+-        }
+-    {
++    if pages.as_ref().is_some_and(|pages| same_mapping(&physical, base, pages)) {
+         remap_saved(n);
+         return address;
+     }
+-    let Some(pages) = pages else {
+-        unmap(&mut physical, base, n * PAGE);
++    let Some(pages) = pages else {
++        unmap(&mut physical, base, len);
+         return address;
+     };
+     // Every page is looked at before the destination is touched: a title
+@@ -2163,8 +2175,8 @@
+         tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page, nothing changed");
+         return std::ptr::null_mut();
+     }
+-    unmap(&mut physical, base, n * PAGE);
+-    let mut i = 0;
++    unmap(&mut physical, base, len);
++    let mut i = 0;
+     while i < n {
+         let Some(first) = slices[i].clone() else {
+             tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
+@@ -5941,7 +5953,13 @@
+     /// alone (a protection set on the view survives, which a new view would
+     /// not); other pages, or a page moved, are mapped as before.
+     #[test]
+-    fn a_mapping_of_the_same_pages_is_left_alone() {
++    fn impossible_mapping_lengths_are_rejected_before_touching_the_page_array() {
++        assert!(map_pages(std::ptr::null_mut(), usize::MAX, std::ptr::null(), false).is_null());
++        assert!(map_pages((usize::MAX - PAGE / 2) as *mut c_void, 1, std::ptr::null(), false).is_null());
++    }
++
++    #[test]
++    fn a_mapping_of_the_same_pages_is_left_alone() {
+         use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+         let pages = allocate(3);
+         let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);

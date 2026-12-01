@@ -229,6 +229,12 @@ try {
     $descriptorHash = (Get-FileHash -LiteralPath $normalizedDescriptor -Algorithm SHA256).Hash
     Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedDescriptor)
     Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedDescriptor)
+    $rangePatch = Join-Path $root 'frontier-patches/range-lock-and-remap-fastpath.patch'
+    $normalizedRange = Join-Path $patchDirectory 'range-lock-and-remap-fastpath.patch'
+    [IO.File]::WriteAllText($normalizedRange, [IO.File]::ReadAllText($rangePatch).Replace($crlf, $lf), $utf8)
+    $rangeHash = (Get-FileHash -LiteralPath $normalizedRange -Algorithm SHA256).Hash
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--check', '--', $normalizedRange)
+    Invoke-Checked $git @('-C', $worktree, 'apply', '--', $normalizedRange)
     Invoke-Checked $git @('-C', $worktree, 'diff', '--check')
     Push-Location -LiteralPath $worktree
     try {
@@ -281,6 +287,7 @@ try {
         uavRetirementPatchSha256 = $retireHash
         fastSubmitAndMappingPatchSha256 = $fastSubmitHash
         descriptorWorkPatchSha256 = $descriptorHash
+        rangeLockPatchSha256 = $rangeHash
         nativeQueueExampleSha256 = $queueExampleHash
         warpQueueQualificationPassed = [bool]($Validate -or $ValidateOnly)
         defaultAdapterQueueQualificationPassed = [bool]$GpuSmoke
