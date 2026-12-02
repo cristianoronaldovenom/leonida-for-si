@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Original standalone D3D12 execution fixture; no game code or assets.
-#include "native-executor.hpp"
+#include "heap-arena.hpp"
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -19,30 +19,33 @@ constexpr UINT pitch = side*4;
 static_assert(pitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0);
 constexpr uint64_t bytes = uint64_t(words) * 4;
 constexpr uint32_t mask = 0x53a17b9d;
-ComPtr<ID3D12Resource> buffer(ID3D12Device* device,D3D12_HEAP_TYPE type,
-    D3D12_RESOURCE_FLAGS flags,D3D12_RESOURCE_STATES initial) {
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type=type; heap.CreationNodeMask=1; heap.VisibleNodeMask=1;
+D3D12_RESOURCE_DESC buffer_desc(D3D12_RESOURCE_FLAGS flags) {
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
     desc.Width=bytes; desc.Height=1; desc.DepthOrArraySize=1; desc.MipLevels=1;
     desc.SampleDesc.Count=1; desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR; desc.Flags=flags;
-    ComPtr<ID3D12Resource> result;
-    check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,initial,nullptr,
-        IID_PPV_ARGS(&result)),"buffer");
-    return result;
+    return desc;
 }
-ComPtr<ID3D12Resource> target(ID3D12Device* device) {
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type=D3D12_HEAP_TYPE_DEFAULT; heap.CreationNodeMask=1; heap.VisibleNodeMask=1;
+D3D12_RESOURCE_DESC target_desc() {
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D; desc.Width=side; desc.Height=side;
     desc.DepthOrArraySize=1; desc.MipLevels=1; desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count=1; desc.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
     desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    return desc;
+}
+ComPtr<ID3D12Resource> resource(ID3D12Device* device,D3D12_HEAP_TYPE type,
+    const D3D12_RESOURCE_DESC& desc,D3D12_RESOURCE_STATES initial,HeapArena* arena) {
+    if(arena) {
+        auto result=arena->make(desc,initial);
+        if(!result) {std::cerr<<"Arena exhausted\n";std::exit(1);}
+        return result;
+    }
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type=type; heap.CreationNodeMask=1; heap.VisibleNodeMask=1;
     ComPtr<ID3D12Resource> result;
-    check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
-        D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&result)),"render target");
+    check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,initial,nullptr,
+        IID_PPV_ARGS(&result)),"committed resource");
     return result;
 }
 void transition(ID3D12GraphicsCommandList* list,ID3D12Resource* buffer,
@@ -64,13 +67,14 @@ struct Slot {
     std::optional<Ticket> readback_ticket;
 };
 int main(int argc,char** argv) {
-    bool hardware=false, reduce_waits=true;
+    bool hardware=false, reduce_waits=true, placed=false;
     unsigned batch_size=1;
     for(int i=1;i<argc;++i) {
         auto arg=std::string_view(argv[i]);
         if(arg=="--hardware") hardware=true;
         else if(arg=="--legacy-waits") reduce_waits=false;
         else if(arg=="--batch=3") batch_size=3;
+        else if(arg=="--placed") placed=true;
         else return 2;
     }
     ComPtr<IDXGIFactory4> factory;
@@ -79,6 +83,18 @@ int main(int argc,char** argv) {
     if(!hardware) check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)),"WARP");
     ComPtr<ID3D12Device> device;
     check(D3D12CreateDevice(warp.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&device)),"device");
+    // Arenas precede the executor so their heap objects outlive all
+    // registered resources, including deferred fence-owned references.
+    std::optional<HeapArena> uploads_heap,readbacks_heap,buffers_heap,targets_heap;
+    if(placed) {
+        const auto plain=buffer_desc(D3D12_RESOURCE_FLAG_NONE);
+        const auto writable=buffer_desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        uploads_heap.emplace(device.Get(),D3D12_HEAP_TYPE_UPLOAD,D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,plain,slots);
+        readbacks_heap.emplace(device.Get(),D3D12_HEAP_TYPE_READBACK,D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,plain,slots);
+        buffers_heap.emplace(device.Get(),D3D12_HEAP_TYPE_DEFAULT,D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,writable,2*slots);
+        targets_heap.emplace(device.Get(),D3D12_HEAP_TYPE_DEFAULT,D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,target_desc(),slots);
+    }
+    auto arena=[](std::optional<HeapArena>& h){return h?&*h:nullptr;};
     Executor executor(device.Get(),16ull<<20,reduce_waits);
     std::array<Slot,slots> resources;
     D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{};
@@ -89,11 +105,16 @@ int main(int argc,char** argv) {
     const auto rtv_stride=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     for(unsigned i=0;i<slots;++i) {
         auto& s=resources[i];
-        s.upload=buffer(device.Get(),D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_GENERIC_READ);
-        s.input=buffer(device.Get(),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_COMMON);
-        s.output=buffer(device.Get(),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
-        s.readback=buffer(device.Get(),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_COPY_DEST);
-        s.image=target(device.Get());
+        s.upload=resource(device.Get(),D3D12_HEAP_TYPE_UPLOAD,buffer_desc(D3D12_RESOURCE_FLAG_NONE),
+            D3D12_RESOURCE_STATE_GENERIC_READ,arena(uploads_heap));
+        s.input=resource(device.Get(),D3D12_HEAP_TYPE_DEFAULT,buffer_desc(D3D12_RESOURCE_FLAG_NONE),
+            D3D12_RESOURCE_STATE_COMMON,arena(buffers_heap));
+        s.output=resource(device.Get(),D3D12_HEAP_TYPE_DEFAULT,buffer_desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            D3D12_RESOURCE_STATE_COMMON,arena(buffers_heap));
+        s.readback=resource(device.Get(),D3D12_HEAP_TYPE_READBACK,buffer_desc(D3D12_RESOURCE_FLAG_NONE),
+            D3D12_RESOURCE_STATE_COPY_DEST,arena(readbacks_heap));
+        s.image=resource(device.Get(),D3D12_HEAP_TYPE_DEFAULT,target_desc(),
+            D3D12_RESOURCE_STATE_COMMON,arena(targets_heap));
         s.rtv.ptr=rtv_start.ptr+SIZE_T(i)*rtv_stride;
         device->CreateRenderTargetView(s.image.Get(),nullptr,s.rtv);
         s.upload_id=executor.register_resource(5*i+1,s.upload.Get()).value();
@@ -104,6 +125,17 @@ int main(int argc,char** argv) {
         if(executor.register_resource(100+i,s.input.Get())) return 1;
     }
     if(executor.bytes()<slots*5*bytes) return 1;
+    if(placed) {
+        // Refuse an extra allocation without changing the arena cursor.
+        auto before=uploads_heap->used();
+        if(uploads_heap->make(buffer_desc(D3D12_RESOURCE_FLAG_NONE),D3D12_RESOURCE_STATE_GENERIC_READ)||
+           uploads_heap->used()!=before) return 1;
+        if(uploads_heap->allocations()+readbacks_heap->allocations()+
+           buffers_heap->allocations()+targets_heap->allocations()!=slots*5) return 1;
+        std::cout<<"Placed arenas: 4 native heaps, "<<slots*5<<" resources, "
+            <<uploads_heap->capacity()+readbacks_heap->capacity()+buffers_heap->capacity()+targets_heap->capacity()
+            <<" reserved bytes\n";
+    }
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
     params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;
