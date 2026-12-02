@@ -1,0 +1,87 @@
+diff --git a/crates/victory-gpu/src/list/thin.rs b/crates/victory-gpu/src/list/thin.rs
+--- a/crates/victory-gpu/src/list/thin.rs
++++ b/crates/victory-gpu/src/list/thin.rs
+@@ -299,8 +299,38 @@
+ static WORK: Condvar = Condvar::new();
+ /// The recordings begun, for [`Front::bound`] (some are gone).
+ static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
+-/// Lists of ours nobody uses, closed.
+-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
++/// Lists of ours nobody uses, closed.
++#[cfg(not(test))]
++static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
++
++fn back_limit(limited: bool, pressured: bool) -> usize {
++    match (limited, pressured) {
++        (true, true) => 8,
++        (false, true) => 16,
++        (true, false) => 32,
++        (false, false) => 64,
++    }
++}
++
++// Return only a private backing wrapper after its Recording loses its final
++// owner. jobs_of has already detached submitted HostLists into GPU flights.
++// No title receives this Box pointer or owns its COM-style reference count.
++#[cfg(not(test))]
++fn return_back(back: usize) {
++    let cap = back_limit(crate::residency::limited_host_ram(), crate::residency::pressured());
++    let retired = {
++        let mut pool = held(&BACKS);
++        pool.push(back);
++        let excess = pool.len().saturating_sub(cap);
++        pool.drain(..excess).collect::<Vec<_>>()
++    };
++    // SAFETY: each address was allocated once with Box::into_raw in
++    // back_list, and is no longer owned by a Recording or the pool.
++    // Release host allocations outside the pool mutex.
++    for back in retired {
++        drop(unsafe { Box::from_raw(back as *mut List) });
++    }
++}
+ /// Since the last line of the log: streams handed over; calls translated and
+ /// the microseconds that took (all threads), recordings translated, and
+ /// recordings let go of in the middle; draws of the bake translated at the
+@@ -493,14 +523,17 @@
+             discard_untranslated(chunk);
+         }
+         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+-        if inner.back != 0 {
+-            if !inner.closed {
+-                // Left in the middle.
+-                STATS[3].fetch_add(1, Relaxed);
+-                super::close(inner.back as This);
+-            }
+-            held(&BACKS).push(inner.back);
+-        }
++        if inner.back != 0 {
++            if !inner.closed {
++                // Left in the middle.
++                STATS[3].fetch_add(1, Relaxed);
++                #[cfg(not(test))]
++                super::close(inner.back as This);
++            }
++            // Tests use a dangling, non-allocated sentinel as their back.
++            #[cfg(not(test))]
++            return_back(inner.back);
++        }
+     }
+ }
+ 
+@@ -1683,7 +1716,15 @@
+     }
+ 
+     #[test]
+-    fn word_pool_limits_capacity_and_reuses_buffers() {
++    fn backing_list_cache_shrinks_under_memory_pressure() {
++        assert_eq!(back_limit(true, true), 8);
++        assert_eq!(back_limit(false, true), 16);
++        assert_eq!(back_limit(true, false), 32);
++        assert_eq!(back_limit(false, false), 64);
++    }
++
++    #[test]
++    fn word_pool_limits_capacity_and_reuses_buffers() {
+         let mut pool = WordPool::new();
+         for _ in 0..WORD_POOL_ITEMS + 10 {
+             let _ = pool.give(Vec::with_capacity(16 * CHUNK));

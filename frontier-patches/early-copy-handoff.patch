@@ -1,0 +1,344 @@
+diff --git a/crates/victory-gpu/src/host/upq.rs b/crates/victory-gpu/src/host/upq.rs
+--- a/crates/victory-gpu/src/host/upq.rs
++++ b/crates/victory-gpu/src/host/upq.rs
+@@ -177,16 +177,85 @@
+     }
+ }
+ 
+-/// None means nothing was submitted; the caller must record its original uploads.
+-/// # Safety
+-/// The source's first `total` bytes are initialized and immutable until drawing finishes.
+-/// The caller holds drawing submission order and retains the returned slot too.
+-pub(super) unsafe fn send(
+-    host: &Host,
+-    drawing: &ID3D12CommandQueue,
+-    source: &ID3D12Resource,
+-    total: u64,
+-) -> Option<Slot> {
++// Opt-in producer-side COPY submission for the existing split sender.
++pub(super) fn early_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("FRONTIER_COPY_EARLY").is_some_and(|v| v == "1"))
++}
++
++static EARLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++
++// A submitted copy which has not yet been attached to DIRECT. Its source
++// reference and slot remain alive even if the published handoff is abandoned.
++pub(super) struct PendingCopy {
++    slot: Option<Slot>,
++    fence: ID3D12Fence,
++    value: u64,
++    _source: ID3D12Resource,
++}
++
++impl PendingCopy {
++    fn wait_cpu(&self) {
++        // SAFETY: this ticket has been signalled on the live COPY queue.
++        unsafe {
++            let done = self.fence.GetCompletedValue();
++            if done != u64::MAX && done < self.value
++                && let Err(e) = self.fence.SetEventOnCompletion(self.value, HANDLE::default())
++            {
++                fail(format_args!("upload copy CPU wait failed ({e})"));
++            }
++            let done = self.fence.GetCompletedValue();
++            if !super::fence_reached(done, self.value) {
++                fail(format_args!("{}", super::fence_short("upload copy queue", done, self.value)));
++            }
++        }
++    }
++
++    /// At the original DIRECT submission point, establish the dependency
++    /// unless COPY is already complete. DIRECT then owns slot retirement.
++    /// # Safety
++    /// Caller retains the immutable source and slot through DIRECT completion.
++    pub(super) unsafe fn attach(mut self, drawing: &ID3D12CommandQueue) -> Slot {
++        // SAFETY: live queues/fence; the copy was submitted and signalled.
++        unsafe {
++            let done = self.fence.GetCompletedValue();
++            if done == u64::MAX {
++                fail(format_args!("{}", super::fence_short("upload copy queue", done, self.value)));
++            }
++            if done < self.value {
++                if let Err(e) = drawing.Wait(&self.fence, self.value) {
++                    tracing::warn!(error = %e, "upload queue GPU wait failed; waiting on CPU");
++                    self.wait_cpu();
++                }
++            } else {
++                EARLY[1].fetch_add(1, Ordering::Relaxed);
++            }
++        }
++        self.slot.take().expect("attached once")
++    }
++}
++
++impl Drop for PendingCopy {
++    fn drop(&mut self) {
++        if let Some(slot) = self.slot.take() {
++            // Nothing on DIRECT references the bounce yet. Wait for COPY
++            // before returning it; the source reference is still alive.
++            self.wait_cpu();
++            EARLY[2].fetch_add(1, Ordering::Relaxed);
++            give_back(slot);
++        }
++    }
++}
++
++/// None means nothing was submitted; the caller records original uploads.
++/// # Safety
++/// The first total bytes are initialized and immutable through COPY and
++/// subsequent DIRECT use. Caller retains the original snapshot.
++pub(super) unsafe fn begin(
++    host: &Host,
++    source: &ID3D12Resource,
++    total: u64,
++) -> Option<PendingCopy> {
+     if total == 0 || total > 512 << 20 {
+         return None;
+     }
+@@ -243,36 +312,47 @@
+             let list = slot.list.cast()?;
+             super::before_send(&q.queue);
+             q.queue.ExecuteCommandLists(&[Some(list)]);
+-            q.sent += 1;
+-            // After Execute, failure must never return a live slot to the pool.
+-            if let Err(e) = q.queue.Signal(&q.fence, q.sent) {
+-                fail(format_args!("upload copy queue signal failed ({e})"));
+-            }
+-            if let Err(e) = drawing.Wait(&q.fence, q.sent) {
+-                tracing::warn!(error = %e, "upload queue GPU wait failed; waiting on CPU");
+-                if let Err(e) = q.fence.SetEventOnCompletion(q.sent, HANDLE::default()) {
+-                    fail(format_args!("upload copy queue CPU wait failed ({e})"));
+-                }
+-                let completed = q.fence.GetCompletedValue();
+-                if !super::fence_reached(completed, q.sent) {
+-                    fail(format_args!("{}", super::fence_short("upload copy queue", completed, q.sent)));
+-                }
+-            }
+-            STATS[0].fetch_add(1, Ordering::Relaxed);
+-            STATS[1].fetch_add(total, Ordering::Relaxed);
+-            Ok(slot)
+-        })()
+-    };
+-    match made {
+-        Ok(slot) => Some(slot),
+-        Err(e) => {
+-            tracing::warn!(error = %e, "upload queue preparation failed; using original uploads");
+-            None
+-        }
+-    }
+-}
+-
+-/// Called only after the plan's DIRECT fence, which follows the COPY fence.
++            q.sent = q.sent.checked_add(1).filter(|&n| n != u64::MAX)
++                .unwrap_or_else(|| fail(format_args!("upload copy fence exhausted")));
++            // After Execute, failure must never return a live slot to the pool.
++            if let Err(e) = q.queue.Signal(&q.fence, q.sent) {
++                fail(format_args!("upload copy queue signal failed ({e})"));
++            }
++            STATS[0].fetch_add(1, Ordering::Relaxed);
++            STATS[1].fetch_add(total, Ordering::Relaxed);
++            Ok(slot)
++        })()
++    };
++    match made {
++        Ok(slot) => Some(PendingCopy {
++            slot: Some(slot), fence: q.fence.clone(), value: q.sent, _source: source.clone(),
++        }),
++        Err(e) => {
++            tracing::warn!(error = %e, "upload queue preparation failed; using original uploads");
++            None
++        }
++    }
++}
++
++/// Original one-stage entry point, preserving existing behavior for
++/// synchronous submissions and callers not enabling early COPY.
++/// # Safety
++/// Same lifetime and ordering requirements as begin and attach.
++pub(super) unsafe fn send(
++    host: &Host,
++    drawing: &ID3D12CommandQueue,
++    source: &ID3D12Resource,
++    total: u64,
++) -> Option<Slot> {
++    // SAFETY: caller guarantees snapshot lifetime and DIRECT ordering.
++    unsafe { Some(begin(host, source, total)?.attach(drawing)) }
++}
++
++pub(super) fn note_early() {
++    EARLY[0].fetch_add(1, Ordering::Relaxed);
++}
++
++/// Called only after the plan's DIRECT fence, which follows the COPY fence.
+ pub(super) fn give_back(mut slot: Slot) {
+     drop(slot.reservation.take());
+     let bytes = slot.bounce.as_ref().map_or(0, |b| b.1);
+@@ -315,8 +395,12 @@
+     STATS[2].fetch_add(1, Ordering::Relaxed);
+ }
+ 
+-pub(super) fn line(frames: f64) {
+-    if let Some(threshold) = threshold() {
++pub(super) fn line(frames: f64) {
++    if early_enabled() {
++        let [submitted, ready, abandoned] = [0, 1, 2].map(|i| EARLY[i].swap(0, Ordering::Relaxed));
++        tracing::info!(submitted, ready_at_attach = ready, abandoned, "COPY handoff interval");
++    }
++    if let Some(threshold) = threshold() {
+         let [sent, bytes, fallback] = [0, 1, 2].map(|i| STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+         if threshold == 0 {
+             tracing::info!(
+@@ -507,7 +591,16 @@
+                 allocator.Reset().unwrap();
+                 list.Reset(&allocator, None).unwrap();
+                 // Unaligned sizes/offsets, separated ranges, and a repeated source span.
+-                let slot = send(host, &host.queue, &source, 1024).expect("copy queue must upload");
++                // Abandon one in-flight private copy without attaching it.
++                // Drop must retire COPY before returning its slot to the pool.
++                let abandoned = begin(host, &source, 1024).expect("copy queue must upload");
++                drop(abandoned);
++                // Exercise the split path as well as the original wrapper.
++                let slot = if round.is_multiple_of(2) {
++                    begin(host, &source, 1024).expect("producer COPY").attach(&host.queue)
++                } else {
++                    send(host, &host.queue, &source, 1024).expect("copy queue must upload")
++                };
+                 let bounce = slot.bounce().unwrap();
+                 for (dst, src, len) in [(0, 3, 13), (300, 311, 257), (600, 3, 13)] {
+                     list.CopyBufferRegion(&card, dst, bounce, src, len);
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -5376,8 +5376,10 @@
+     looked: CardLooked<'a>,
+     sent_as: u64,
+     dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<Vec<(usize, usize)>>)>,
+-    whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+-    own: Option<send::Own>,
++    whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
++    // Declared before own so abandonment retires COPY before the snapshot.
++    early_upload: Option<upq::PendingCopy>,
++    own: Option<send::Own>,
+ }
+ 
+ /// Returns sorted, coalesced ranges for `ranges`: borrows `ranges` directly
+@@ -8213,11 +8215,12 @@
+             declared,
+             looked,
+             sent_as,
+-            dirty,
+-            whole,
+-            own,
+-        })
+-    }
++            dirty,
++            whole,
++            early_upload: None,
++            own,
++        })
++    }
+ 
+     /// [`Host::card_before`]'s second half: the list that sends what was
+     /// taken goes to the queue (`order`, if held, is let go once it is
+@@ -8228,10 +8231,11 @@
+             declared,
+             looked,
+             sent_as,
+-            dirty,
+-            whole,
+-            own,
+-        } = take;
++            dirty,
++            whole,
++            mut early_upload,
++            own,
++        } = take;
+         let shared = CARD_SHARED.get()?;
+         let mut used: Vec<(bool, Prelude)> = Vec::new();
+         let mut looks = None;
+@@ -8270,15 +8274,22 @@
+                     if let Some(own) = &own {
+                         // Only the private snapshot is immutable for the entire
+                         // asynchronous transfer. Keep shared staging on DIRECT.
+-                        if upq::on() && looks.is_none() {
+-                            let (source, used) = own.source();
+-                            if upq::wants(used) {
+-                                upload_slot = upq::send(self, &self.queue, source, used);
+-                                if upload_slot.is_none() && used != 0 {
+-                                    upq::fallback();
+-                                }
+-                            }
+-                        }
++                        if looks.is_none() {
++                            if let Some(pending) = early_upload.take() {
++                                upload_slot = Some(pending.attach(&self.queue));
++                            } else if upq::on() {
++                                let (source, used) = own.source();
++                                if upq::wants(used) {
++                                    upload_slot = upq::send(self, &self.queue, source, used);
++                                    if upload_slot.is_none() && used != 0 {
++                                        upq::fallback();
++                                    }
++                                }
++                            }
++                        } else {
++                            // Diagnostics requires original DIRECT staging.
++                            drop(early_upload.take());
++                        }
+                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
+                             upload_slot.as_ref().and_then(upq::Slot::bounce));
+                     }
+@@ -10447,7 +10458,7 @@
+         // Published: what goes up is taken here, before the next
+         // submission's steps and refreshes write the CPU sides ([`send`]);
+         // the list that sends it is recorded by the thread that sends.
+-        let (card, take) = if publish {
++        let (card, mut take) = if publish {
+             (None, self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))))
+         } else {
+             (self.card_before(&declared, &picked, flown), None)
+@@ -10456,9 +10467,23 @@
+         snapped(&mut snapping);
+         // `VICTORY_SEND_BESIDE=1` copies `Shadow::data` asynchronously in `card_take`;
+         // join it before `placed_copy` or the next submission mutates those CPU sides.
+-        if let Some(own) = take.as_ref().and_then(|t| t.own.as_ref()) {
+-            own.copied();
+-        }
++        if let Some(take) = take.as_mut()
++            && let Some(own) = take.own.as_ref()
++        {
++            own.copied();
++            if upq::early_enabled() && upq::on() && !upcheck::on() {
++                let (source, used) = own.source();
++                if upq::wants(used) {
++                    // SAFETY: the producer has completed the immutable
++                    // snapshot. Only the private bounce is written by COPY.
++                    // The handoff owns both until DIRECT retirement.
++                    take.early_upload = unsafe { upq::begin(self, source, used) };
++                    if take.early_upload.is_some() {
++                        upq::note_early();
++                    }
++                }
++            }
++        }
+         if let Some(probe) = probe {
+             let finished = FINISHED.load(Ordering::Acquire);
+             let carded = card.is_some() || take.is_some();
+diff --git a/crates/victory-hle/src/modules/audio.rs b/crates/victory-hle/src/modules/audio.rs
+--- a/crates/victory-hle/src/modules/audio.rs
++++ b/crates/victory-hle/src/modules/audio.rs
+@@ -1299,8 +1299,10 @@
+     /// The state of each heap counts what was allocated from it. (Other
+     /// tests share the heap, so the counts are lower bounds.)
+     #[test]
+-    fn heap_state_counts_each_heap() {
+-        let mut ptr = std::ptr::null_mut();
++    fn heap_state_counts_each_heap() {
++        // This test also allocates from the process-global APU heap.
++        let _serial = lock(&CONTEXT_TESTS);
++        let mut ptr = std::ptr::null_mut();
+         assert_eq!(ApuAlloc(&mut ptr, std::ptr::null_mut(), 100, 64, 2), S_OK);
+         let mut state = ApuHeapState::default();
+         assert_eq!(ApuHeapGetState(&mut state, 2), S_OK);

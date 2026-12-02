@@ -1,0 +1,35 @@
+diff --git a/crates/victory-gpu/src/list/thin.rs b/crates/victory-gpu/src/list/thin.rs
+--- a/crates/victory-gpu/src/list/thin.rs
++++ b/crates/victory-gpu/src/list/thin.rs
+@@ -1641,8 +1641,11 @@
+             Plain::COPY_RESOURCE as u64,
+             Plain::COPY_RESOURCE_X as u64,
+             Plain::COPY_MEMORY as u64,
+-            Plain::RESOLVE as u64,
+-            Plain::RESOLVE_QUERIES as u64,
++            Plain::RESOLVE as u64,
++            // Query begin/end may record GPU work; do not classify as bindings.
++            Plain::BEGIN_QUERY as u64,
++            Plain::END_QUERY as u64,
++            Plain::RESOLVE_QUERIES as u64,
+             Plain::EXECUTE_INDIRECT as u64,
+             Plain::WRITE32 as u64,
+             Plain::WRITE64 as u64,
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -1086,12 +1086,8 @@
+             "VICTORY_SHADER_SOURCE_HASH",
+             "VICTORY_SHADER_SWITCHES",
+             "VICTORY_REQUIRE_HW_GPU",
+-            // The differential fuzzer's (oracle_tests.rs): how many programs, from
+-            // which seed, which shapes it leaves out, where it writes its cases.
+-            "VICTORY_ORACLE_RUNS",
+-            "VICTORY_ORACLE_SEED",
+-            "VICTORY_ORACLE_AVOID",
+-            "VICTORY_ORACLE_OUT",
++            // Removed differential-fuzzer switches are not part of the
++            // current translator source inventory.
+         ];
+         let read: Vec<&str> = victory_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
+         assert!(read.contains(&"VICTORY_WAVE_WIDE"), "the translator's switches are listed: {read:?}");

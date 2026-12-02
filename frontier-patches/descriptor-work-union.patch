@@ -1,0 +1,86 @@
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -949,7 +949,29 @@
+     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SPREAD").is_none_or(|v| v != "0"))
+ }
+ 
+-/// The host copy and range the buffer view of each of a heap's slots reads
++// Slot bitmaps and slots_where enumerate in ascending order. Merge their
++// snapshots without sorting a combined vector or scheduling a slot twice.
++fn merge_slots(left: Vec<u32>, right: Vec<u32>) -> Vec<u32> {
++    if left.is_empty() { return right; }
++    if right.is_empty() { return left; }
++    let mut out = Vec::with_capacity(left.len().saturating_add(right.len()));
++    let (mut a, mut b) = (left.into_iter().peekable(), right.into_iter().peekable());
++    while let (Some(&x), Some(&y)) = (a.peek(), b.peek()) {
++        if x <= y {
++            out.push(x);
++            a.next();
++            if x == y { b.next(); }
++        } else {
++            out.push(y);
++            b.next();
++        }
++    }
++    out.extend(a);
++    out.extend(b);
++    out
++}
++
++/// The host copy and range the buffer view of each of a heap's slots reads
+ /// ([`State::heap_buffers`]), by slot.
+ struct HeapRanges<T> {
+     /// Index into `dense` per slot (`u32::MAX` = empty).
+@@ -1045,9 +1067,27 @@
+ 
+ #[cfg(test)]
+ mod heap_range_tests {
+-    use super::{HEAP_ROUND, HeapRanges};
++    use super::{HEAP_ROUND, HeapRanges, merge_slots};
+ 
+-    /// Round by round every slot is looked at again once, whatever was
++    #[test]
++    fn descriptor_work_union_is_unique_and_matches_reference() {
++        for a in 1..=17 {
++            for b in 1..=19 {
++                let left: Vec<u32> = (0..4096).filter(|n| n % a == 0).collect();
++                let right: Vec<u32> = (0..4096).filter(|n| n % b == 0).collect();
++                let mut expected = left.clone();
++                expected.extend(&right);
++                expected.sort_unstable();
++                expected.dedup();
++                assert_eq!(merge_slots(left, right), expected);
++            }
++        }
++        assert_eq!(merge_slots(vec![], vec![0, u32::MAX]), [0, u32::MAX]);
++        assert_eq!(merge_slots(vec![0, u32::MAX], vec![]), [0, u32::MAX]);
++        assert_eq!(merge_slots(vec![0, u32::MAX], vec![0, u32::MAX]), [0, u32::MAX]);
++    }
++
++    /// Round by round every slot is looked at again once, whatever was
+     /// written between, and what a slot holds is what was found last.
+     #[test]
+     fn every_slot_is_looked_at_again_in_a_round() {
+@@ -1830,9 +1870,7 @@
+         // The written ones, and this pass's part of the others.
+         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
+         ranges.forget_part(part, parts);
+-        let mut slots = host.buffer_slots_of(part, parts);
+-        slots.extend(changed);
+-        slots
++        merge_slots(host.buffer_slots_of(part, parts), changed)
+     } else {
+         changed
+     };
+@@ -1847,9 +1885,7 @@
+     // Meanwhile what shaders write through the one is not in the other
+     // before the copy back and a refresh, a frame late.
+     if !all && crate::shadow::grow() && crate::shadow::any_taken_over() {
+-        slots.extend(ranges.slots_where(|copy| copy.is_taken_over()));
+-        slots.sort_unstable();
+-        slots.dedup();
++        slots = merge_slots(slots, ranges.slots_where(|copy| copy.is_taken_over()));
+     }
+     // Whether the device was there before the pass: a view that removes
+     // it is named below.

@@ -1,0 +1,308 @@
+diff --git a/crates/victory-gpu/src/queue/behind.rs b/crates/victory-gpu/src/queue/behind.rs
+--- a/crates/victory-gpu/src/queue/behind.rs
++++ b/crates/victory-gpu/src/queue/behind.rs
+@@ -212,14 +212,32 @@
+ 
+     /// Adds to the end of the line, and has it looked at.
+     pub(super) fn push(&self, queue: usize, what: impl IntoIterator<Item = W>) {
+-        let what: Vec<W> = what.into_iter().collect();
+-        let mark = if what.iter().any(W::runs) { W::mark_now() } else { 0 };
+-        let mut state = self.lock();
+-        for what in what {
+-            Self::put(&mut state, queue, what, mark);
+-        }
++        let mut input = what.into_iter();
++        // Exact singleton iterators are common for individual signals,
++        // waits and presents. Keep them on the stack. Never call an
++        // arbitrary iterator or obtain a heap mark under the lane mutex.
++        let mut state = if input.size_hint() == (1, Some(1)) {
++            // Size hints are advisory: preserve empty and larger inputs.
++            match input.next() {
++                None => self.lock(),
++                Some(first) => match input.next() {
++                    Some(second) => {
++                        let batch: Vec<_> = std::iter::once(first).chain(std::iter::once(second)).chain(input).collect();
++                        self.put_batch(queue, batch)
++                    }
++                    None => {
++                        let mark = if first.runs() { W::mark_now() } else { 0 };
++                        let mut state = self.lock();
++                        Self::put(&mut state, queue, first, mark);
++                        state
++                    }
++                }
++            }
++        } else {
++            self.put_batch(queue, input.collect())
++        };
+         state.asked += 1;
+         gaps::change(Change::Notify);
+         drop(state);
+         self.work.notify_one();
+     }
+@@ -226,5 +244,14 @@
+ 
++    fn put_batch(&self, queue: usize, batch: Vec<W>) -> MutexGuard<'_, State<W>> {
++        let mark = if batch.iter().any(W::runs) { W::mark_now() } else { 0 };
++        let mut state = self.lock();
++        for what in batch {
++            Self::put(&mut state, queue, what, mark);
++        }
++        state
++    }
++
+     /// Adds `what` if `queue` has anything in the line or being done (or
+     /// `always`); else does `now`, with nothing of the queue's able to come
+     /// in between.
+     pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
+@@ -334,8 +361,19 @@
+         let parts = entry.what.unfold();
+         STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+         state.runs -= runs;
+         state.runs += parts.iter().filter(|p| p.runs()).count();
+-        for (i, what) in parts.into_iter().enumerate() {
+-            state.items.insert(at + i, Entry { number, queue, what, mark });
+-        }
++        let count = parts.len();
++        // For a large expansion, append once and rotate the suffix once
++        // instead of repeatedly moving the same queued entries.
++        // Small expansions and tail insertions keep the cheap deque path.
++        if count >= 8 && at > 0 && at < state.items.len() {
++            state.items.reserve(count);
++            state.items.extend(parts.into_iter().map(|what| Entry { number, queue, what, mark }));
++            state.items.make_contiguous()[at..].rotate_right(count);
++        } else {
++            state.items.reserve(count);
++            for (i, what) in parts.into_iter().enumerate() {
++                state.items.insert(at + i, Entry { number, queue, what, mark });
++            }
++        }
+     }
+@@ -357,10 +395,34 @@
+         Some(present)
+     }
+ 
+-    /// Does one entry: the oldest that is the first of its queue and free to
+-    /// run. Whether there was one. Only one thread calls this.
+-    fn step(&self, limit: u64) -> Result<(), Reason> {
+-        // Each queue's first entry, oldest first.
++    // The sole consumer removes the oldest item; producers only append.
++    fn pop_oldest(state: &mut State<W>) -> Entry<W> {
++        let entry = state.items.pop_front().expect("oldest submission still present");
++        state.stuck = None;
++        state.running = Some(entry.queue);
++        entry
++    }
++
++    /// Select a ready entry. The common path neither allocates a heads
++    /// vector nor walks the backlog: the oldest ready entry always wins.
++    fn select(&self, limit: u64) -> Result<(Entry<W>, bool), Reason> {
++        let oldest_ask = {
++            let mut state = self.lock();
++            let Some(first) = state.items.front().filter(|e| e.number < limit) else {
++                return Err(Reason::Unknown);
++            };
++            match first.what.ask() {
++                None => return Ok((Self::pop_oldest(&mut state), false)),
++                Some(ask) => ask,
++            }
++        };
++        // A readiness check may touch external state. Never hold the lane
++        // mutex while doing it. Only this consumer can remove the head.
++        if W::met(&oldest_ask) {
++            return Ok((Self::pop_oldest(&mut self.lock()), false));
++        }
++        // A blocked head needs the original cross-queue search and
++        // present/force policy. Each queue's first entry, oldest first.
+         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
+         // Whether one of them stands for others not known yet.
+         let mut folded = false;
+@@ -367,9 +429,20 @@
+         {
+             let state = self.lock();
++            // The usual small set of queues needs no hash allocation.
++            // Switch to an indexed membership check for larger backlogs,
++            // while preserving the order of the first entry of each queue.
++            let mut seen: Option<std::collections::HashSet<usize>> = None;
+             for e in state.items.iter().take_while(|e| e.number < limit) {
+-                if !heads.iter().any(|h| h.1 == e.queue) {
++                let first = match &mut seen {
++                    Some(seen) => seen.insert(e.queue),
++                    None => !heads.iter().any(|h| h.1 == e.queue),
++                };
++                if first {
+                     heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
+                     folded |= e.what.folded();
++                    if heads.len() == 8 && seen.is_none() {
++                        seen = Some(heads.iter().map(|h| h.1).collect());
++                    }
+                 }
+             }
+         }
+@@ -413,9 +486,9 @@
+                 }
+             }
+         };
+-        let mut entry = {
+-            let mut state = self.lock();
+-            let Some(at) = state.items.iter().position(|e| e.number == number) else {
++        let entry = {
++            let mut state = self.lock();
++            let Some(at) = state.items.iter().position(|e| e.number == number) else {
+                 return Err(Reason::Unknown);
+             };
+             let Some(entry) = state.items.remove(at) else {
+@@ -423,9 +496,15 @@
+             };
+             state.stuck = None;
+             state.running = Some(entry.queue);
+-            entry
+-        };
+-        let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
++            entry
++        };
++        Ok((entry, forced))
++    }
++
++    /// Does one entry, keeping all original unfolding and batching rules.
++    fn step(&self, limit: u64) -> Result<(), Reason> {
++        let (mut entry, forced) = self.select(limit)?;
++        let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
+         // The highest mark of what it is made of (`crate::heap_marks`).
+         let mut mark = entry.mark;
+         if entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
+@@ -451,7 +530,7 @@
+         while runs > 0 && !forced {
+             let next = {
+                 let mut state = self.lock();
+-                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
++                let at = state.items.iter().take_while(|e| e.number < limit).position(|e| e.queue == entry.queue);
+                 at.and_then(|at| Some((at, state.items.remove(at)?)))
+             };
+             let Some((at, next)) = next else {
+@@ -1079,8 +1158,9 @@
+ 
+     impl Work for T {
+         type Ask = (usize, u64);
+-        fn ask(&self) -> Option<(usize, u64)> {
+-            match self {
++        fn ask(&self) -> Option<(usize, u64)> {
++            ASKS_HERE.with(|count| count.set(count.get() + 1));
++            match self {
+                 &T::Wait(fence, value) | &T::Folded(fence, value, _) => Some((fence, value)),
+                 _ => None,
+             }
+@@ -1166,7 +1246,8 @@
+     }
+ 
+     thread_local! {
+-        static FORCED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++        static FORCED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++        static ASKS_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+         /// What [`Work::mark_now`] and [`Work::mark_later`] give in a test.
+         static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+@@ -1234,7 +1315,81 @@
+     }
+ 
+     #[test]
+-    fn a_delayed_fence_reports_its_head_until_the_producer_finishes() {
++    fn ready_head_selection_does_not_scan_a_large_backlog() {
++        let lane = Lane::new();
++        let log: Log = Default::default();
++        // Distinct queues make the old head-building scan visit every job.
++        for queue in 0..1024 {
++            lane.push(queue, [T::Present("p", log.clone())]);
++        }
++        ASKS_HERE.set(0);
++        assert!(lane.step(1024).is_ok());
++        assert!(ASKS_HERE.get() <= 3, "ready-head selection scanned other queues");
++        assert_eq!(lane.lock().items.len(), 1023);
++        assert_eq!(*log.lock().unwrap(), ["p"]);
++    }
++
++    #[test]
++    fn large_deferred_expansion_preserves_queue_order_and_snapshot() {
++        let lane = Lane::new();
++        let log: Log = Default::default();
++        let f = fence();
++        lane.push(1, [T::Wait(f, 2)]);
++        lane.push(2, [T::Folded(f, 1, (0..16).map(|_| T::Run("part", log.clone())).collect())]);
++        lane.push(2, [T::Run("tail", log.clone())]);
++        crate::fence::set(f as This, 1);
++        let limit = lane.lock().next;
++        lane.push(2, [T::Run("outside", log.clone())]);
++        assert!(lane.step(limit).is_ok());
++        {
++            let state = lane.lock();
++            assert_eq!(state.items.len(), 19);
++            assert_eq!(state.items[0].queue, 1);
++            assert!(state.items.iter().skip(1).take(16).all(|e| e.number == 1));
++            assert_eq!(state.items[17].number, 2);
++            assert_eq!(state.items[18].number, 3);
++        }
++        lane.look(limit);
++        assert_eq!(log.lock().unwrap().len(), 17);
++        assert_eq!(log.lock().unwrap().last().unwrap(), "tail");
++        MARKS.take();
++    }
++
++    #[test]
++    fn blocked_head_with_many_queues_keeps_each_queue_order() {
++        let lane = Lane::new();
++        let log: Log = Default::default();
++        let f = fence();
++        for queue in 0..64 {
++            lane.push(queue, [T::Wait(f, 1), T::Run("held", log.clone())]);
++        }
++        lane.push(64, [T::Signal(f, 1, log.clone())]);
++        look(&lane);
++        let log = log.lock().unwrap();
++        assert_eq!(log.first().unwrap(), "signal 1");
++        assert_eq!(log.len(), 65);
++        assert!(log[1..].iter().all(|s| s == "held"));
++        MARKS.take();
++    }
++
++    #[test]
++    fn ready_fence_head_preserves_snapshot_boundary() {
++        let lane = Lane::new();
++        let f = fence();
++        let log: Log = Default::default();
++        lane.push(1, [T::Wait(f, 1)]);
++        lane.push(2, [T::Run("after limit", log.clone())]);
++        crate::fence::set(f as This, 1);
++        assert!(lane.step(1).is_ok());
++        assert!(lane.step(1).is_err());
++        assert!(log.lock().unwrap().is_empty());
++        look(&lane);
++        assert_eq!(*log.lock().unwrap(), ["after limit"]);
++        MARKS.take();
++    }
++
++    #[test]
++    fn a_delayed_fence_reports_its_head_until_the_producer_finishes() {
+         let lane = Lane::new();
+         let f = fence();
+         let log: Log = Default::default();
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -2633,10 +2633,13 @@
+     // it. A page an earlier range of the call maps (or unmaps) counts as it
+     // will be then.
+     {
+-        let _busy = Busy::begin();
+-        let _changing = victory_gpu::title_memory_remapping();
+-        let physical = physical();
+-        if let Some(from) = missing_source(pages, |page| physical.slice_at(page).is_some()) {
++        let _busy = Busy::begin();
++        // This pass reads only Physical's mapping metadata, never bytes
++        // at the mapped addresses, and does not change any mappings.
++        // The Physical mutex already stabilizes that metadata. Avoid a
++        // whole-address-space remap lock that stalls unrelated refreshes.
++        let physical = physical();
++        if let Some(from) = missing_source(pages, |page| physical.slice_at(page).is_some()) {
+             tracing::warn!(from = format_args!("{from:#x}"), "a page-mapping copy from a page that is not mapped: nothing changed");
+             return false;
+         }

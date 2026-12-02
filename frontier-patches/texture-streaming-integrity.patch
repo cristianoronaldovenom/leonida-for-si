@@ -1,0 +1,164 @@
+diff --git a/crates/victory-gpu/src/texture/ahead.rs b/crates/victory-gpu/src/texture/ahead.rs
+--- a/crates/victory-gpu/src/texture/ahead.rs
++++ b/crates/victory-gpu/src/texture/ahead.rs
+@@ -238,7 +238,8 @@
+         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+     }
+     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+-    if !crate::residency::allow_staging_growth(false)
++    if crate::residency::pressured()
++        || !crate::residency::allow_staging_growth(false)
+         || BYTES.load(Relaxed) >= most
+         || copy.flags() & 0x7 != 0
+         || copy.state.load(Relaxed) != 0
+@@ -265,22 +266,19 @@
+     };
+     let bytes = staging.read as u64;
+     let contained = CONTENDED.load(Relaxed) && admit();
+-    if contained {
+-        let limit = most.min(admit_bytes());
+-        if BYTES.fetch_update(Relaxed, Relaxed, |used| reservation(used, bytes, limit)).is_err() {
+-            DEFERRED_BYTES.fetch_add(bytes, Relaxed);
+-            copy.ahead.store(LISTED, Relaxed);
+-            return turned_down();
+-        }
+-    }
++    // Apply the hard limit on every claim. Checking BYTES then fetch_add
++    // allowed concurrent claimants and large textures to overshoot the cap.
++    let limit = if contained { most.min(admit_bytes()) } else { most };
++    if BYTES.fetch_update(Relaxed, Relaxed, |used| reservation(used, bytes, limit)).is_err() {
++        DEFERRED_BYTES.fetch_add(bytes, Relaxed);
++        copy.ahead.store(LISTED, Relaxed);
++        return turned_down();
++    }
+     if super::no_wait() && super::fill_unlocked() {
+         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
+     }
+     let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+-    if !contained {
+-        BYTES.fetch_add(bytes, Relaxed);
+-    }
+-    {
++    {
+         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+         way.push((job.copy.serial, job.clone()));
+         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+@@ -348,17 +346,27 @@
+                     })
+                     .ok()?
+             };
+-            for n in 0..2 {
+-                let worker = Worker::new(&host.device, queue.clone()).ok()?;
+-                std::thread::Builder::new()
+-                    .name(format!("uploads ahead {n}"))
+-                    .spawn(move || {
+-                        crate::cores::keep_off_the_frames_cores("uploads ahead");
+-                        worker.work()
+-                    })
+-                    .ok()?;
+-            }
+-            Some(Queue(queue))
++            let mut started = 0;
++            for n in 0..2 {
++                let worker = match Worker::new(&host.device, queue.clone()) {
++                    Ok(worker) => worker,
++                    Err(e) => {
++                        tracing::warn!(error = %e, "texture COPY worker creation failed");
++                        continue;
++                    }
++                };
++                match std::thread::Builder::new()
++                    .name(format!("uploads ahead {n}"))
++                    .spawn(move || {
++                        crate::cores::keep_off_the_frames_cores("uploads ahead");
++                        worker.work()
++                    })
++                {
++                    Ok(_) => started += 1,
++                    Err(e) => tracing::warn!(error = %e, "texture COPY worker spawn failed"),
++                }
++            }
++            (started > 0).then_some(Queue(queue))
+         })
+         .as_ref()
+         .map(|q| &q.0)
+@@ -404,10 +412,13 @@
+                 }
+             }
+             value += 1;
+-            if let Err(e) = self.copy(&jobs, value) {
+-                tracing::warn!(error = %e, "uploads ahead did not run");
+-            }
+-            finish(jobs);
++            if let Err(e) = self.copy(&jobs, value) {
++                // The jobs may be referenced by commands already submitted.
++                // Do not mark them DONE, run descriptor flips, or free staging
++                // on an unconfirmed fence. Use the existing GPU failure path.
++                crate::host::fail(format_args!("texture COPY batch {value} failed: {e}"));
++            }
++            finish(jobs);
+         }
+     }
+ 
+@@ -450,7 +461,11 @@
+             drop(last);
+             self.queue.Signal(&self.fence, value)?;
+             // (Without an event: this waits.)
+-            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
++            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
++            let completed = self.fence.GetCompletedValue();
++            if !copy_completed(completed, value) {
++                crate::host::fail(format_args!("texture COPY fence did not complete batch {value}: {completed}"));
++            }
+         }
+         Ok(())
+     }
+@@ -482,7 +497,11 @@
+     }
+ }
+ 
+-/// The jobs' copies have run.
++fn copy_completed(completed: u64, target: u64) -> bool {
++    completed != u64::MAX && completed >= target
++}
++
++/// The jobs' copies have run.
+ fn finish(jobs: Vec<Arc<Job>>) {
+     for job in &jobs {
+         job.staging.uploaded.store(true, Relaxed);
+@@ -567,7 +586,34 @@
+     }
+ 
+     #[test]
+-    fn the_contended_queue_admits_only_what_fits() {
++    fn copy_completion_rejects_lost_device_and_short_fences() {
++        assert!(copy_completed(42, 42));
++        assert!(copy_completed(43, 42));
++        assert!(!copy_completed(41, 42));
++        assert!(!copy_completed(u64::MAX, 42));
++    }
++
++    #[test]
++    fn atomic_reservations_never_exceed_a_shared_budget() {
++        let used = AtomicU64::new(0);
++        let accepted = AtomicUsize::new(0);
++        std::thread::scope(|scope| {
++            for _ in 0..8 {
++                scope.spawn(|| {
++                    for _ in 0..100 {
++                        if used.fetch_update(Relaxed, Relaxed, |n| reservation(n, 4, 256)).is_ok() {
++                            accepted.fetch_add(1, Relaxed);
++                        }
++                    }
++                });
++            }
++        });
++        assert_eq!(accepted.load(Relaxed), 64);
++        assert_eq!(used.load(Relaxed), 256);
++    }
++
++    #[test]
++    fn the_contended_queue_admits_only_what_fits() {
+         let limit = 16 << 20;
+         assert_eq!(reservation(limit - 1, 1, limit), Some(limit));
+         assert_eq!(reservation(limit, 1, limit), None);

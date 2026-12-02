@@ -1,0 +1,211 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -15637,11 +15637,11 @@
+     /// The present itself; whether one that may tear was refused (and made again without).
+     fn present(job: &Job, pace: &mut Pace) -> bool {
+         let began = trace_to().map(|_| stamp());
+-        if let Some(c) = &job.copy {
+-            if let Err(e) = copy_in(&job.chain, c) {
+-                super::fail(format_args!("present frame {}: copy queue preparation failed: {e}", job.frame));
+-            }
+-        }
++        if let Some(c) = &job.copy
++            && let Err(e) = copy_in(&job.chain, c)
++        {
++            super::fail(format_args!("present frame {}: copy queue preparation failed: {e}", job.frame));
++        }
+         // (A paced present waits for its refresh and cannot tear.)
+         if pace_asked() != 0 && let Some(c) = &job.copy {
+             // The card has drawn the frame when this returns (no handle: the call waits), so
+@@ -15692,12 +15692,12 @@
+             static SAID: std::sync::Once = std::sync::Once::new();
+             SAID.call_once(|| tracing::warn!(code = %shown, frame = job.frame, "a present was refused (logged once)"));
+         }
+-        if let Some(c) = &job.copy {
+-            // SAFETY: the queue's own fence; the copy and the present are before it.
+-            if let Err(e) = unsafe { c.queue.Signal(&c.ran, c.at) } {
+-                super::fail(format_args!("present frame {}: completion fence signal failed: {e}", job.frame));
+-            }
+-        }
++        if let Some(c) = &job.copy
++            // SAFETY: the queue's own fence; the copy and present are before it.
++            && let Err(e) = unsafe { c.queue.Signal(&c.ran, c.at) }
++        {
++            super::fail(format_args!("present frame {}: completion fence signal failed: {e}", job.frame));
++        }
+         refused
+     }
+ 
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -1254,13 +1254,10 @@
+ /// worker in the minute before the world, 6 s each, and the ones the world
+ /// asked for queued behind them: every frame then waited its 500 ms in vain
+ /// for 25 s. Off (0) by default.
+-fn keep_free() -> usize {
+-    static N: OnceLock<usize> = OnceLock::new();
+-    *N.get_or_init(|| {
+-        let asked = std::env::var("VICTORY_PIPELINE_KEEP_FREE").ok().and_then(|v| v.trim().parse().ok());
+-        reserved_workers(asked, GENERAL_WORKERS.load(Ordering::Relaxed))
+-    })
+-}
++fn keep_free(workers: usize) -> usize {
++    let asked = std::env::var("VICTORY_PIPELINE_KEEP_FREE").ok().and_then(|v| v.trim().parse().ok());
++    reserved_workers(asked, workers)
++}
+ 
+ fn reserved_workers(asked: Option<usize>, workers: usize) -> usize {
+     asked.unwrap_or(usize::from(workers >= 4)).min(workers.saturating_sub(1))
+@@ -1323,7 +1320,9 @@
+     promotions_since_sweep: usize,
+     requested: VecDeque<Arc<Pending>>,
+     /// Early and slow pipelines being made ([`keep_free`]).
+-    unasked_now: usize,
++    unasked_now: usize,
++    general_workers: usize,
++    reserved: usize,
+     /// When a pipeline last went into a list other than the slow one.
+     others_at: Option<Instant>,
+     /// Compute ones being made that no draw asked for, and how many may be
+@@ -1343,7 +1342,9 @@
+             slow_now: 0,
+             promotions_since_sweep: 0,
+             requested: VecDeque::new(),
+-            unasked_now: 0,
++            unasked_now: 0,
++            general_workers: 0,
++            reserved: 0,
+             others_at: None,
+             early_compute_now: 0,
+             early_compute_cap: usize::MAX,
+@@ -1431,7 +1432,7 @@
+                 p = if most_dropped_first() { most_dropped(&mut self.requested) } else { newest(&mut self.requested) }
+                     .map(|p| quickest(&mut self.requested, p));
+             }
+-            let free = keep_free() == 0 || self.unasked_now + keep_free() < GENERAL_WORKERS.load(Ordering::Relaxed);
++            let free = self.reserved == 0 || self.unasked_now < self.general_workers.saturating_sub(self.reserved);
+             let mut early = p.is_none() && free && !asked_only;
+             if early {
+                 p = unclaimed(&mut self.early);
+@@ -1458,7 +1459,7 @@
+             }
+         }
+         let p = p?;
+-        if unasked && keep_free() > 0 {
++        if unasked && self.reserved > 0 {
+             p.was_unasked.store(true, Ordering::Relaxed);
+             self.unasked_now += 1;
+         }
+@@ -1706,16 +1707,11 @@
+ fn workers() -> bool {
+     static RUNNING: OnceLock<bool> = OnceLock::new();
+     *RUNNING.get_or_init(|| {
+-        let mut running = false;
+-        crate::indirect::early();
++        let mut general_started = 0;
++        crate::indirect::early();
+         let workers = configured_worker_count();
+         tracing::info!(workers, "pipeline workers");
+-        GENERAL_WORKERS.store(workers, Ordering::Relaxed);
+-        if compute_kept() > 0 {
+-            let cap = workers.saturating_sub(compute_kept()).max(1);
+-            tracing::info!(cap, "workers for compute pipelines no draw asked for (VICTORY_COMPUTE_KEEP)");
+-            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).early_compute_cap = cap;
+-        }
++        // Publish actual capacity after all spawn attempts; start() cannot enqueue until initialization returns.
+         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+         for i in 0..workers + screens + asked_workers() {
+             let screens_only = (workers..workers + screens).contains(&i);
+@@ -1798,11 +1794,25 @@
+                 });
+             if let Err(e) = spawned {
+                 tracing::warn!(error = %e, "no pipeline worker");
+-            } else {
+-                running = true;
+-            }
+-        }
+-        if let Some(every) = save_timer() {
++            } else if i < workers {
++                general_started += 1;
++            }
++        }
++        GENERAL_WORKERS.store(general_started, Ordering::Relaxed);
++        {
++            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++            queue.general_workers = general_started;
++            queue.reserved = keep_free(general_started);
++            if compute_kept() > 0 {
++                queue.early_compute_cap = general_started.saturating_sub(compute_kept()).max(1);
++            }
++        }
++        tracing::info!(general_started, reserved = keep_free(general_started), "pipeline workers available");
++        if general_started == 0 {
++            // Request-only workers cannot drain ordinary early jobs.
++            return false;
++        }
++        if let Some(every) = save_timer() {
+             tracing::info!(secs = every.as_secs(), "pipeline library also saved on a timer");
+             let saver = std::thread::Builder::new().name("victory-pipelines-save".into()).spawn(move || loop {
+                 std::thread::sleep(every);
+@@ -1812,9 +1822,9 @@
+                 tracing::warn!(error = %e, "no pipeline library saver");
+             }
+         }
+-        running
+-    })
+-}
++        true
++    })
++}
+ 
+ /// `VICTORY_LIBRARY_SAVE_TIMER_S=N`: the library is also saved every N
+ /// seconds (5 to 3600) on a thread of its own. The workers save only after a
+@@ -1968,7 +1978,25 @@
+     }
+ 
+     #[test]
+-    fn reserved_worker_policy_respects_explicit_limits() {
++    fn a_reserved_worker_remains_for_requested_jobs() {
++        let mut queue = Queue::new();
++        queue.general_workers = 2;
++        queue.reserved = 1;
++        let a = Arc::new(Pending::new(Vec::new(), None));
++        let b = Arc::new(Pending::new(Vec::new(), None));
++        let requested = Arc::new(Pending::new(Vec::new(), None));
++        assert_eq!(queue.push_as(&a, EARLY, false), Some(true));
++        assert_eq!(queue.push_as(&b, EARLY, false), Some(true));
++        assert!(Arc::ptr_eq(&queue.pop(false, 2).unwrap(), &a));
++        assert!(queue.pop(false, 2).is_none());
++        assert_eq!(queue.push_as(&requested, REQUESTED, false), Some(true));
++        assert!(Arc::ptr_eq(&queue.pop(false, 2).unwrap(), &requested));
++        queue.unasked_now -= 1;
++        assert!(Arc::ptr_eq(&queue.pop(false, 2).unwrap(), &b));
++    }
++
++    #[test]
++    fn reserved_worker_policy_respects_explicit_limits() {
+         assert_eq!(reserved_workers(None, 1), 0);
+         assert_eq!(reserved_workers(None, 3), 0);
+         assert_eq!(reserved_workers(None, 4), 1);
+diff --git a/crates/victory-gpu/src/host/upq.rs b/crates/victory-gpu/src/host/upq.rs
+--- a/crates/victory-gpu/src/host/upq.rs
++++ b/crates/victory-gpu/src/host/upq.rs
+@@ -181,9 +181,13 @@
+             }
+             if let Err(e) = drawing.Wait(&q.fence, q.sent) {
+                 tracing::warn!(error = %e, "upload queue GPU wait failed; waiting on CPU");
+-                if let Err(e) = q.fence.SetEventOnCompletion(q.sent, HANDLE::default()) {
+-                    fail(format_args!("upload copy queue CPU wait failed ({e})"));
+-                }
++                if let Err(e) = q.fence.SetEventOnCompletion(q.sent, HANDLE::default()) {
++                    fail(format_args!("upload copy queue CPU wait failed ({e})"));
++                }
++                let completed = q.fence.GetCompletedValue();
++                if !super::fence_reached(completed, q.sent) {
++                    fail(format_args!("{}", super::fence_short("upload copy queue", completed, q.sent)));
++                }
+             }
+             STATS[0].fetch_add(1, Ordering::Relaxed);
+             STATS[1].fetch_add(total, Ordering::Relaxed);

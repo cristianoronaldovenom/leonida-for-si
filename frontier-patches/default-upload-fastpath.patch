@@ -1,0 +1,177 @@
+diff --git a/crates/victory-gpu/src/host/send.rs b/crates/victory-gpu/src/host/send.rs
+--- a/crates/victory-gpu/src/host/send.rs
++++ b/crates/victory-gpu/src/host/send.rs
+@@ -769,9 +769,11 @@
+ /// Where a submission's bytes are taken to.
+ pub(super) struct Own {
+     memory: Memory,
+-    plan: PlanBuffers,
+-    used: u64,
+-    /// The long runs, still being copied on the kept threads
++    plan: PlanBuffers,
++    used: u64,
++    // A pure long-run upload has no need for the scatter shader or PSO.
++    has_pairs: bool,
++    /// The long runs, still being copied on the kept threads
+     /// ([`beside`]); [`Own::copied`] waits for them.
+     copying: std::sync::Mutex<Option<crate::shadow::Beside>>,
+ }
+@@ -916,19 +918,36 @@
+     }
+ }
+ 
+-/// Takes what `dirty` sends up out of the CPU sides.
+-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
+-    let began = std::time::Instant::now();
+-    pass(host)?;
+-    let mut scratch = TakeScratchGuard::take();
+-    let mut plan = PlanBuffers::take();
+-    // Runs of whole words of the copy: only those are pairs. (A byte beside
+-    // them in a word may be the card's.)
+-    let summary = plan_dirty_ranges(dirty.iter().map(|(_, ranges)| ranges.as_slice()), &mut plan, &mut scratch.0.chunk_plans);
+-    if summary.used == 0 {
+-        return None;
+-    }
+-    let memory = memory(host, summary.used)?;
++// ByteAddressBuffer.Load2 uses a 32-bit byte offset. The last pair
++// must fit as a complete eight-byte access; reject an unrepresentable
++// snapshot before allocating or recording it.
++fn scatter_addressable(at: u64, words: u32) -> bool {
++    words == 0 || at.checked_add(u64::from(words) * 8).is_some_and(|end| end <= 1u64 << 32)
++}
++
++/// Takes what `dirty` sends up out of the CPU sides.
++pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
++    let began = std::time::Instant::now();
++    let mut scratch = TakeScratchGuard::take();
++    let mut plan = PlanBuffers::take();
++    // Runs of whole words of the copy: only those are pairs. (A byte beside
++    // them in a word may be the card's.)
++    let summary = plan_dirty_ranges(dirty.iter().map(|(_, ranges)| ranges.as_slice()), &mut plan, &mut scratch.0.chunk_plans);
++    if summary.used == 0 {
++        return None;
++    }
++    let has_pairs = summary.total_pair_words != 0;
++    if has_pairs {
++        if summary.total_pair_words > (1u64 << 29)
++            || !plan.copies.iter().all(|copy| scatter_addressable(copy.pairs.0, copy.pairs.1))
++        {
++            // Use the existing non-scatter fallback rather than truncating
++            // a shader byte address. No upload has been allocated yet.
++            return None;
++        }
++        pass(host)?;
++    }
++    let memory = memory(host, summary.used)?;
+     scratch.0.moves.reserve(plan.runs.len());
+     for ((shadow, _), copy) in dirty.iter().zip(&plan.copies) {
+         let copy_runs = plan.copy_runs(copy);
+@@ -1006,7 +1025,7 @@
+     }
+     STATS[2].fetch_add(summary.total_pair_words, Ordering::Relaxed);
+     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+-    Some(Own { memory, plan, used: summary.used, copying: std::sync::Mutex::new(copying) })
++    Some(Own { memory, plan, used: summary.used, has_pairs, copying: std::sync::Mutex::new(copying) })
+ }
+ 
+ impl Own {
+@@ -1074,8 +1093,8 @@
+             if !first.is_empty() {
+                 crate::barstat::rb(list, first);
+             }
+-            if let Some(pass) = pass(host)
+-                && self.plan.copies.iter().any(|c| c.pairs.1 > 0)
++            if self.has_pairs
++                && let Some(pass) = pass(host)
+             {
+                 list.SetComputeRootSignature(&pass.root);
+                 list.SetPipelineState(&pass.pso);
+@@ -1115,7 +1134,17 @@
+     };
+ 
+     #[test]
+-    fn parallel_copy_threshold_requires_multiple_tasks() {
++    fn scatter_address_limit_rejects_overflow() {
++        assert!(super::scatter_addressable(0, 1));
++        assert!(super::scatter_addressable((1u64 << 32) - 8, 1));
++        assert!(!super::scatter_addressable((1u64 << 32) - 8, 2));
++        assert!(!super::scatter_addressable(1u64 << 32, 1));
++        assert!(!super::scatter_addressable(u64::MAX, 1));
++        assert!(super::scatter_addressable(u64::MAX, 0));
++    }
++
++    #[test]
++    fn parallel_copy_threshold_requires_multiple_tasks() {
+         assert!(!parallel_copy_work(
+             false,
+             PARALLEL_COPY_MIN_RUNS,
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -8192,17 +8192,27 @@
+         }
+         // A copy whose shader writes are declared for the first time gets
+         // its bytes from before, whole.
+-        let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
+-        for shadow in declared.iter().map(|d| &d.0).chain(looked.iter(&declared).map(|l| &l.0)) {
+-            if shadow.card_make_before(|size| {
+-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
+-                name(&before, || "title buffer on the card, hashes of its pieces".into());
+-                Some(before)
+-            }) {
+-                whole.push(shadow.clone());
+-                if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
+-                    dirty.push((shadow.clone(), Arc::new(Vec::new())));
+-                }
++        let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
++        // Most frames make no new hash buffers. Build an index only on
++        // demand, once the dirty set is large enough to justify it.
++        let mut dirty_index: Option<std::collections::HashSet<usize>> = None;
++        for shadow in declared.iter().map(|d| &d.0).chain(looked.iter(&declared).map(|l| &l.0)) {
++            if shadow.card_make_before(|size| {
++                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
++                name(&before, || "title buffer on the card, hashes of its pieces".into());
++                Some(before)
++            }) {
++                whole.push(shadow.clone());
++                if dirty_index.is_none() && dirty.len() >= 64 {
++                    dirty_index = Some(dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect());
++                }
++                let new = match &mut dirty_index {
++                    Some(index) => index.insert(Arc::as_ptr(shadow) as usize),
++                    None => !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)),
++                };
++                if new {
++                    dirty.push((shadow.clone(), Arc::new(Vec::new())));
++                }
+             }
+         }
+         // The bytes as they are now, whatever later submissions put there.
+@@ -8320,8 +8330,13 @@
+                     let batch_enabled = card_batch();
+                     let differs_gpu = shared.differs.0.GetGPUVirtualAddress();
+                     let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
+-                    let jobs_cap = (shared.jobs.2 / 8) as u32;
+-                    for (shadow, ranges) in &dirty {
++                    let jobs_cap = (shared.jobs.2 / 8) as u32;
++                    // First-use hashing can touch thousands of resources
++                    // during streaming. Keep the small steady-state path
++                    // allocation-free, but avoid quadratic pointer searches.
++                    let whole_index: Option<std::collections::HashSet<usize>> =
++                        (whole.len() > 8).then(|| whole.iter().map(|s| Arc::as_ptr(s) as usize).collect());
++                    for (shadow, ranges) in &dirty {
+                         let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
+                             continue;
+                         };
+@@ -8332,7 +8347,10 @@
+                         // compare after the lists hashes the declared
+                         // pieces and flags those whose hash is another.
+                         let joins = rehash_runs() || own.is_some();
+-                        let is_whole = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
++                        let is_whole = match &whole_index {
++                            Some(index) => index.contains(&(Arc::as_ptr(shadow) as usize)),
++                            None => whole.iter().any(|s| Arc::ptr_eq(s, shadow)),
++                        };
+                         let runs: Vec<crate::shadow::CardSpan> = if is_whole {
+                             vec![shadow.card_run(0, usize::MAX)]
+                         } else if joins {

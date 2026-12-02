@@ -1,0 +1,74 @@
+name: Frontier Windows build
+on:
+  push:
+    branches: [main, pc-compatibility-upgrade]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: frontier-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  dependency-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Compile and run standalone Rust dependency tests
+        run: |
+          rustc --edition=2021 --test -D warnings frontier-v2/graph.rs -o /tmp/frontier-graph-tests
+          /tmp/frontier-graph-tests
+      - name: Test independent displayed-frame gate
+        run: python3 frontier-display-qualify.py --self-test
+  release-build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Compile release and run CLI smoke
+        shell: pwsh
+        run: ./Frontier-Build.ps1 -Initialize
+      - name: Verify release receipt
+        shell: pwsh
+        run: |
+          $r = Get-Content -Raw frontier-build/build-receipt.json | ConvertFrom-Json
+          if ($r.parentCommit -ne $env:GITHUB_SHA -or -not $r.sendPoolProductionPatchSha256 -or -not $r.frameWorkerBatchingPatchSha256 -or -not $r.presentSlotRingPatchSha256 -or -not $r.textureStreamRegistryPatchSha256 -or -not $r.sparsePieceMergePatchSha256 -or -not $r.defaultUploadFastpathPatchSha256 -or -not $r.earlyCopyHandoffPatchSha256 -or -not $r.pipelineIsolationPatchSha256 -or -not $r.cliSmokePassed) { throw 'Build receipt incomplete or from a different commit' }
+          $actual = (Get-FileHash frontier-build/x86_64-pc-windows-msvc/release/victory.exe -Algorithm SHA256).Hash
+          if ($r.binarySha256 -ne $actual) { throw 'Release binary hash mismatch' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontier-build-receipt
+          path: frontier-build/build-receipt.json
+          if-no-files-found: error
+  validate:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Test frame metrics on synthetic data
+        run: |
+          python frontier-frame-metrics.py --self-test
+          python frontier-compare.py --self-test
+      - name: Strict workspace validation
+        shell: pwsh
+        run: ./Frontier-Build.ps1 -Initialize -ValidateOnly
+      - name: Verify validation receipt
+        shell: pwsh
+        run: |
+          $r = Get-Content -Raw frontier-build/validation-receipt.json | ConvertFrom-Json
+          if ($r.parentCommit -ne $env:GITHUB_SHA -or -not $r.sendPoolProductionPatchSha256 -or -not $r.frameWorkerBatchingPatchSha256 -or -not $r.presentSlotRingPatchSha256 -or -not $r.textureStreamRegistryPatchSha256 -or -not $r.sparsePieceMergePatchSha256 -or -not $r.defaultUploadFastpathPatchSha256 -or -not $r.earlyCopyHandoffPatchSha256 -or -not $r.pipelineIsolationPatchSha256 -or -not $r.workspaceValidationPassed -or -not $r.warpQueueQualificationPassed) { throw 'Validation receipt incomplete or from a different commit' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontier-validation-receipt
+          path: frontier-build/validation-receipt.json
+          if-no-files-found: error

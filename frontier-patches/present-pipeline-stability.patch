@@ -1,0 +1,344 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1459,7 +1459,21 @@
+     }
+ }
+ 
+-static HOST: OnceLock<Option<Host>> = OnceLock::new();
++fn present_device_lost(hr: windows::core::HRESULT) -> bool {
++    [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DEVICE_HUNG,
++        DXGI_ERROR_DRIVER_INTERNAL_ERROR].contains(&hr)
++}
++
++fn check_present_failure(hr: windows::core::HRESULT, frame: u64) {
++    if hr.is_err() && (present_device_lost(hr) || made_host().is_some_and(|h| {
++        // SAFETY: read-only device query.
++        unsafe { h.device.GetDeviceRemovedReason() }.is_err()
++    })) {
++        fail(format_args!("present frame {frame}: GPU device failed ({hr})"));
++    }
++}
++
++static HOST: OnceLock<Option<Host>> = OnceLock::new();
+ 
+ /// The host GPU if it is made already.
+ pub(crate) fn made_host() -> Option<&'static Host> {
+@@ -2184,7 +2198,16 @@
+     use super::*;
+ 
+     #[test]
+-    fn reset_error_preserves_the_operation_and_hresult() {
++    fn device_loss_is_distinct_from_recoverable_present_errors() {
++        assert!(present_device_lost(DXGI_ERROR_DEVICE_REMOVED));
++        assert!(present_device_lost(DXGI_ERROR_DEVICE_RESET));
++        assert!(present_device_lost(DXGI_ERROR_DEVICE_HUNG));
++        assert!(!present_device_lost(DXGI_ERROR_INVALID_CALL));
++        assert!(!present_device_lost(windows::core::HRESULT(0)));
++    }
++
++    #[test]
++    fn reset_error_preserves_the_operation_and_hresult() {
+         use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+         use windows::core::Error;
+         let oom = reset_error("allocator", &Error::from_hresult(E_OUTOFMEMORY));
+@@ -15563,8 +15586,10 @@
+             THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
+         });
+         if !THREAD.load(std::sync::atomic::Ordering::Acquire) {
+-            present(&job, &mut Pace::default());
+-            return;
++            let refused = present(&job, &mut Pace::default());
++            let mut state = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
++            state.get_or_insert_with(State::default).refused |= refused;
++            return;
+         }
+         let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+         let state = s.get_or_insert_with(State::default);
+@@ -15585,7 +15610,11 @@
+             // The list before this one has run: its allocator can be used again. (No handle:
+             // the call returns when the value is reached.)
+             if c.at > 1 {
+-                c.ran.SetEventOnCompletion(c.at - 1, HANDLE::default())?;
++                c.ran.SetEventOnCompletion(c.at - 1, HANDLE::default())?;
++                let completed = c.ran.GetCompletedValue();
++                if !super::fence_reached(completed, c.at - 1) {
++                    super::fail(format_args!("{}", super::fence_short("present allocator reuse", completed, c.at - 1)));
++                }
+             }
+             c.allocator.Reset()?;
+             c.list.Reset(&c.allocator, None)?;
+@@ -15609,24 +15638,30 @@
+     fn present(job: &Job, pace: &mut Pace) -> bool {
+         let began = trace_to().map(|_| stamp());
+         if let Some(c) = &job.copy {
+-            let copied = copy_in(&job.chain, c);
+-            if let Err(e) = &copied {
+-                static SAID: std::sync::Once = std::sync::Once::new();
+-                SAID.call_once(|| tracing::warn!(error = %e, frame = job.frame, "a frame could not be copied to the back buffer on the swap chain's queue (logged once)"));
+-            }
++            if let Err(e) = copy_in(&job.chain, c) {
++                super::fail(format_args!("present frame {}: copy queue preparation failed: {e}", job.frame));
++            }
+         }
+         // (A paced present waits for its refresh and cannot tear.)
+         if pace_asked() != 0 && let Some(c) = &job.copy {
+             // The card has drawn the frame when this returns (no handle: the call waits), so
+             // that the pace counts from when it is there and the present does not wait for it.
+             // SAFETY: a fence of ours.
+-            let _ = unsafe { c.drawn.SetEventOnCompletion(c.at, HANDLE::default()) };
++            if let Err(e) = unsafe { c.drawn.SetEventOnCompletion(c.at, HANDLE::default()) } {
++                super::fail(format_args!("present frame {}: drawn fence wait failed: {e}", job.frame));
++            }
++            // SAFETY: the live drawing fence.
++            let completed = unsafe { c.drawn.GetCompletedValue() };
++            if !super::fence_reached(completed, c.at) {
++                super::fail(format_args!("{}", super::fence_short("present pacing", completed, c.at)));
++            }
+         }
+         let paced = pace.wait(&job.chain, job.scene);
+         let called = began.map(|_| stamp());
+         // SAFETY: the swap chain's own call, by the one thread that uses it now.
+         let shown = unsafe { job.chain.Present(0, if job.tearing && !paced { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) };
+-        pace.presented();
++        super::check_present_failure(shown, job.frame);
++        pace.presented();
+         if let (Some(began), Some(called)) = (began, called) {
+             let returned = stamp();
+             let mut statistics = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+@@ -15647,15 +15682,21 @@
+         if shown.is_err() && job.tearing {
+             tracing::warn!(code = %shown, frame = job.frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+             // SAFETY: as above.
+-            let _ = unsafe { job.chain.Present(0, DXGI_PRESENT(0)) };
+-            refused = true;
++            let retry = unsafe { job.chain.Present(0, DXGI_PRESENT(0)) };
++            super::check_present_failure(retry, job.frame);
++            if retry.is_err() {
++                tracing::warn!(code = %retry, frame = job.frame, "present retry refused");
++            }
++            refused = true;
+         } else if shown.is_err() {
+             static SAID: std::sync::Once = std::sync::Once::new();
+             SAID.call_once(|| tracing::warn!(code = %shown, frame = job.frame, "a present was refused (logged once)"));
+         }
+         if let Some(c) = &job.copy {
+             // SAFETY: the queue's own fence; the copy and the present are before it.
+-            let _ = unsafe { c.queue.Signal(&c.ran, c.at) };
++            if let Err(e) = unsafe { c.queue.Signal(&c.ran, c.at) } {
++                super::fail(format_args!("present frame {}: completion fence signal failed: {e}", job.frame));
++            }
+         }
+         refused
+     }
+@@ -15777,7 +15818,9 @@
+         pub(super) fn hand(&mut self, main: &ID3D12CommandQueue, chain: &IDXGISwapChain3, from: &ID3D12Resource, tearing: bool, frame: u64) {
+             self.at += 1;
+             // SAFETY: a fence of ours, after the frame's lists on the main queue.
+-            let _ = unsafe { main.Signal(&self.drawn, self.at) };
++            if let Err(e) = unsafe { main.Signal(&self.drawn, self.at) } {
++                super::fail(format_args!("present frame {frame}: drawing fence signal failed: {e}"));
++            }
+             hand_job(Job {
+                 chain: chain.clone(),
+                 tearing,
+@@ -17209,13 +17252,22 @@
+             } else {
+                 p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })
+             };
+-            let mut retry = None;
+-            if shown.is_err() && p.presents_tearing {
++            if !deferred_present {
++                check_present_failure(shown, frame);
++            }
++            let mut retry = None;
++            if shown.is_err() && p.presents_tearing {
+                 // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
+                 // were not shown. The rest of the run presents at the next refresh.
+                 tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+                 p.presents_tearing = false;
+-                retry = Some(p.swap_chain.Present(0, DXGI_PRESENT(0)).0);
++                let again = p.swap_chain.Present(0, DXGI_PRESENT(0));
++                check_present_failure(again, frame);
++                if again.is_err() && !p.present_refused {
++                    p.present_refused = true;
++                    tracing::warn!(code = %again, frame, "present retry refused");
++                }
++                retry = Some(again.0);
+             } else if shown.is_err() && !p.present_refused {
+                 p.present_refused = true;
+                 tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -1219,7 +1219,7 @@
+ /// `VICTORY_PIPELINE_SLOW=1`: the limit with a warm library too, as before.
+ fn slow_limit() -> usize {
+     static COLD: OnceLock<usize> = OnceLock::new();
+-    let cold = *COLD.get_or_init(|| (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1));
++    let cold = *COLD.get_or_init(|| (configured_worker_count() / 4).max(1));
+     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+     let asked = *ASKED.get_or_init(|| match std::env::var_os("VICTORY_PIPELINE_SLOW") {
+         Some(v) if v == "0" => Some(false),
+@@ -1257,12 +1257,16 @@
+ fn keep_free() -> usize {
+     static N: OnceLock<usize> = OnceLock::new();
+     *N.get_or_init(|| {
+-        let n = std::env::var("VICTORY_PIPELINE_KEEP_FREE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+-        n.min(GENERAL_WORKERS.load(Ordering::Relaxed).saturating_sub(1))
++        let asked = std::env::var("VICTORY_PIPELINE_KEEP_FREE").ok().and_then(|v| v.trim().parse().ok());
++        reserved_workers(asked, GENERAL_WORKERS.load(Ordering::Relaxed))
+     })
+ }
+ 
+-/// How long nothing but known slow pipelines must have been queued before
++fn reserved_workers(asked: Option<usize>, workers: usize) -> usize {
++    asked.unwrap_or(usize::from(workers >= 4)).min(workers.saturating_sub(1))
++}
++
++/// How long nothing but known slow pipelines must have been queued before
+ /// [`quiet_slow_limit`] holds.
+ const QUIET: Duration = Duration::from_secs(2);
+ 
+@@ -1274,7 +1278,7 @@
+ fn quiet_slow_limit() -> usize {
+     static LIMIT: OnceLock<usize> = OnceLock::new();
+     *LIMIT.get_or_init(|| {
+-        let workers = worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get()));
++        let workers = configured_worker_count();
+         quiet_limit(std::env::var("VICTORY_PIPELINE_SLOW_QUIET").ok().as_deref(), workers, slow_limit())
+     })
+ }
+@@ -1300,9 +1304,10 @@
+ 
+ /// The unclaimed entry of `list` that took longest by `ms` (the first among
+ /// equals); claimed ones are dropped from it.
+-fn longest(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Option<Arc<Pending>> {
+-    list.retain(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
+-    let at = (0..list.len()).max_by_key(|&i| (ms(&list[i].key), std::cmp::Reverse(i)))?;
++fn longest(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64, compute_free: bool) -> Option<Arc<Pending>> {
++    list.retain(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
++    let at = (0..list.len()).filter(|&i| compute_free || list[i].graphics.is_some())
++        .max_by_key(|&i| (ms(&list[i].key), std::cmp::Reverse(i)))?;
+     list.remove(at)
+ }
+ 
+@@ -1434,9 +1439,9 @@
+             }
+             if p.is_none() && free && !asked_only && self.slow_now < slow_limit {
+                 p = if hits_first() {
+-                    shortest(&mut self.slow, super::library::slow_ms)
++                    shortest(&mut self.slow, super::library::slow_ms, compute_free)
+                 } else if longest_first() {
+-                    longest(&mut self.slow, super::library::slow_ms)
++                    longest(&mut self.slow, super::library::slow_ms, compute_free)
+                 } else {
+                     unclaimed(&mut self.slow)
+                 };
+@@ -1530,9 +1535,10 @@
+ 
+ /// The unclaimed entry of `list` that took least by `ms` (the first among
+ /// equals), for [`hits_first`]; claimed ones are dropped.
+-fn shortest(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Option<Arc<Pending>> {
+-    list.retain(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
+-    let at = (0..list.len()).min_by_key(|&i| (ms(&list[i].key), i))?;
++fn shortest(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64, compute_free: bool) -> Option<Arc<Pending>> {
++    list.retain(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
++    let at = (0..list.len()).filter(|&i| compute_free || list[i].graphics.is_some())
++        .min_by_key(|&i| (ms(&list[i].key), i))?;
+     list.remove(at)
+ }
+ 
+@@ -1674,7 +1680,8 @@
+ /// driver compiles each pipeline on one thread, so after a translator change
+ /// thousands of compute pipelines wait on the workers; with a warm library
+ /// they sit idle (two thirds, at most 16, before).
+-fn worker_count(asked: Option<usize>, processors: usize) -> usize {
++#[cfg(test)]
++fn worker_count(asked: Option<usize>, processors: usize) -> usize {
+     worker_count_for(asked, processors, false)
+ }
+ 
+@@ -1686,19 +1693,22 @@
+     }
+ }
+ 
+-/// Starts the workers ([`worker_count`]) on first use.
++fn configured_worker_count() -> usize {
++    static COUNT: OnceLock<usize> = OnceLock::new();
++    *COUNT.get_or_init(|| worker_count_for(
++        std::env::var("VICTORY_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
++        std::thread::available_parallelism().map_or(2, |n| n.get()),
++        crate::residency::limited_host_ram(),
++    ))
++}
++
++/// Starts the configured workers on first use.
+ fn workers() -> bool {
+     static RUNNING: OnceLock<bool> = OnceLock::new();
+     *RUNNING.get_or_init(|| {
+         let mut running = false;
+         crate::indirect::early();
+-        let workers = worker_count_for(
+-            std::env::var("VICTORY_PIPELINE_WORKERS")
+-                .ok()
+-                .and_then(|v| v.trim().parse().ok()),
+-            std::thread::available_parallelism().map_or(2, |n| n.get()),
+-            crate::residency::limited_host_ram(),
+-        );
++        let workers = configured_worker_count();
+         tracing::info!(workers, "pipeline workers");
+         GENERAL_WORKERS.store(workers, Ordering::Relaxed);
+         if compute_kept() > 0 {
+@@ -1958,7 +1968,17 @@
+     }
+ 
+     #[test]
+-    fn worker_count_follows_the_processors_and_the_switch() {
++    fn reserved_worker_policy_respects_explicit_limits() {
++        assert_eq!(reserved_workers(None, 1), 0);
++        assert_eq!(reserved_workers(None, 3), 0);
++        assert_eq!(reserved_workers(None, 4), 1);
++        assert_eq!(reserved_workers(Some(0), 12), 0);
++        assert_eq!(reserved_workers(Some(99), 4), 3);
++        assert_eq!(reserved_workers(Some(1), 0), 0);
++    }
++
++    #[test]
++    fn worker_count_follows_the_processors_and_the_switch() {
+         assert_eq!(worker_count(None, 1), 2);
+         assert_eq!(worker_count(None, 24), 18);
+         assert_eq!(worker_count(None, 32), 24);
+@@ -2532,7 +2552,8 @@
+         };
+         let mut list: VecDeque<_> = ["a", "b", "c", "d", "e"].map(one).into();
+         list[1].queue_state.store(MAKING, Ordering::Relaxed);
+-        let taken: Vec<String> = std::iter::from_fn(|| longest(&mut list, ms)).map(|p| p.key.clone()).collect();
++        assert!(longest(&mut list, ms, false).is_none());
++        let taken: Vec<String> = std::iter::from_fn(|| longest(&mut list, ms, true)).map(|p| p.key.clone()).collect();
+         assert_eq!(taken, ["c", "d", "a", "e"]);
+     }
+ 
+@@ -2552,7 +2573,8 @@
+         };
+         let mut list: VecDeque<_> = ["a", "b", "c", "d", "e"].map(one).into();
+         list[1].queue_state.store(MAKING, Ordering::Relaxed);
+-        let taken: Vec<String> = std::iter::from_fn(|| shortest(&mut list, ms)).map(|p| p.key.clone()).collect();
++        assert!(shortest(&mut list, ms, false).is_none());
++        let taken: Vec<String> = std::iter::from_fn(|| shortest(&mut list, ms, true)).map(|p| p.key.clone()).collect();
+         assert_eq!(taken, ["e", "c", "a", "d"]);
+     }
+ 
+diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
+--- a/crates/victory-gpu/src/copystat.rs
++++ b/crates/victory-gpu/src/copystat.rs
+@@ -1467,7 +1467,8 @@
+ }
+ 
+ /// Bytes as megabytes, for the diagnostics logs.
+-fn mb(bytes: u64) -> f64 {
++#[allow(dead_code)] // Retained diagnostics helper.
++fn mb(bytes: u64) -> f64 {
+     bytes as f64 / (1 << 20) as f64
+ }
+ 

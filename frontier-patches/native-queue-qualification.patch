@@ -1,0 +1,28 @@
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -80,7 +80,11 @@
+ #[cfg(windows)]
+ mod host;
+ #[cfg(windows)]
+-pub use host::{settings_pad_capture, settings_pad_key};
++pub use host::{settings_pad_capture, settings_pad_key};
++#[cfg(windows)]
++mod frontier_queues;
++#[cfg(windows)]
++pub use frontier_queues::frontier_queue_smoke;
+ /// Controller access to the in-process settings menu.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum SettingsPadMode {
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -1391,7 +1391,7 @@
+                 crate::resource::host_transition(resource, state);
+                 // (Lists not translated yet leave it in no state yet: the
+                 // one it is in when its turn in the line comes.)
+-                let state = if crate::list::thin::wanted() { u32::MAX } else { state };
++                let state = if crate::list::thin::on() { u32::MAX } else { state };
+                 (resource as usize, copy, state)
+             })
+         };

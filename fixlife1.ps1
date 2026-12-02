@@ -1,5 +1,11 @@
-$p = Join-Path $PSScriptRoot 'leonida\crates\leonida-hle\src\modules\lifecycle.rs'
-$t = [IO.File]::ReadAllText($p) -replace "`r`n", "`n"
+#requires -Version 5.1
+[CmdletBinding()]
+param([string]$SourceRoot = '', [switch]$CheckOnly)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'PC-RepairCommon.ps1')
+$p = Resolve-RepairTarget -SourceRoot $SourceRoot -RelativePath 'crates\leonida-hle\src\modules\lifecycle.rs' -ScriptRoot $PSScriptRoot
+$source = Read-RepairSource -Path $p
+$t = $source.Text
 
 function Sub([string]$old, [string]$new) {
   $n = ([regex]::Matches($t, [regex]::Escape($old))).Count
@@ -73,5 +79,5 @@ Sub $oldLimit ''
 Sub "`nfn fit_with_limit(" "`n#[cfg(test)]`nfn fit_with_limit("
 Sub "`n/// ``width`` x ``height`` scaled down to fit ``area``, or unchanged if it fits`n/// (or is ``CW_USEDEFAULT``).`nfn fit_into(" "`n/// ``width`` x ``height`` scaled down to fit ``area``, or unchanged if it fits`n/// (or is ``CW_USEDEFAULT``).`n#[cfg(test)]`nfn fit_into("
 
-[IO.File]::WriteAllText($p, ($t -replace "`n", "`r`n"), (New-Object Text.UTF8Encoding($false)))
+Write-RepairSource -Path $p -Source $source -Text $t -CheckOnly:$CheckOnly
 'ok A-C'

@@ -1,0 +1,115 @@
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -1345,7 +1345,38 @@
+     Held(guard)
+ }
+ 
+-/// The change of mapping (`victory_gpu::title_memory_remapping`) for a
++// Keep an ordered, disjoint union of the protected ranges, in the same
++// (address, length) representation used by title_memory_remapping_of.
++fn normalize_mapping_ranges(ranges: &mut Vec<(usize, usize)>) {
++    for (at, len) in ranges.iter_mut() {
++        *len = (*len).min(usize::MAX - *at);
++    }
++    ranges.retain(|&(_, len)| len != 0);
++    ranges.sort_unstable();
++    let mut used = 0usize;
++    for i in 0..ranges.len() {
++        let (at, len) = ranges[i];
++        let end = at + len;
++        if used != 0 {
++            let (prev, size) = &mut ranges[used - 1];
++            if at <= *prev + *size {
++                *size = (*prev + *size).max(end) - *prev;
++                continue;
++            }
++        }
++        ranges[used] = (at, len);
++        used += 1;
++    }
++    ranges.truncate(used);
++}
++
++fn mapping_covered(ranges: &[(usize, usize)], at: usize, len: usize) -> bool {
++    if len == 0 { return true; }
++    let i = ranges.partition_point(|&(start, _)| start <= at);
++    i != 0 && at.saturating_add(len) <= ranges[i - 1].0.saturating_add(ranges[i - 1].1)
++}
++
++/// The change of mapping (`victory_gpu::title_memory_remapping`) for a
+ /// change of `wanted` (`(at, len)` each), then [`PHYSICAL`]: in that order,
+ /// as everywhere (a reader that holds the first may fault into a lazy view
+ /// and need the second, [`materialize`]).
+@@ -1361,21 +1392,23 @@
+         let changing = victory_gpu::title_memory_remapping();
+         return (changing, physical());
+     }
+-    let mut ranges = physical().touched(wanted);
+-    loop {
++    let mut ranges = physical().touched(wanted);
++    normalize_mapping_ranges(&mut ranges);
++    loop {
+         let changing = victory_gpu::title_memory_remapping_of(&ranges);
+         let held = physical();
+         let now = held.touched(wanted);
+-        if now.iter().all(|&(at, len)| ranges.iter().any(|&(a, l)| a <= at && at + len <= a + l)) {
++        if now.iter().all(|&(at, len)| mapping_covered(&ranges, at, len)) {
+             return (changing, held);
+         }
+         drop(held);
+         drop(changing);
+-        ranges.extend(now);
+-    }
+-}
+-
+-thread_local! {
++        ranges.extend(now);
++        normalize_mapping_ranges(&mut ranges);
++    }
++}
++
++thread_local! {
+     /// This thread holds [`PHYSICAL`]: a fault of its own in lazily mapped
+     /// title memory cannot be made real here ([`materialize`]).
+     static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+@@ -5921,7 +5954,38 @@
+         pages
+     }
+ 
+-    /// The bytes of one page, through a view of our own.
++    #[test]
++    fn mapping_coverage_matches_byte_reference_and_merges_adjacency() {
++        let mut ranges = vec![(20, 8), (4, 5), (9, 4), (7, 2), (25, 8), (12, 0)];
++        let before = ranges.clone();
++        normalize_mapping_ranges(&mut ranges);
++        assert_eq!(ranges, [(4, 9), (20, 13)]);
++        for at in 0..=40 {
++            for len in 0..=40 {
++                let expected = (at..at + len).all(|byte| {
++                    before.iter().any(|&(a, l)| a <= byte && byte < a + l)
++                });
++                assert_eq!(mapping_covered(&ranges, at, len), expected);
++            }
++        }
++        let mut edge = vec![(usize::MAX - 2, 9), (usize::MAX, 1)];
++        normalize_mapping_ranges(&mut edge);
++        assert_eq!(edge, [(usize::MAX - 2, 2)]);
++        assert!(mapping_covered(&edge, usize::MAX - 2, 2));
++    }
++
++    #[test]
++    fn mapping_coverage_handles_large_scatter_batches() {
++        let mut ranges: Vec<_> = (0..8192).rev().map(|i| (i * 8, 4)).collect();
++        normalize_mapping_ranges(&mut ranges);
++        assert_eq!(ranges.len(), 8192);
++        for i in 0..8192 {
++            assert!(mapping_covered(&ranges, i * 8 + 1, 3));
++            assert!(!mapping_covered(&ranges, i * 8 + 1, 4));
++        }
++    }
++
++    /// The bytes of one page, through a view of our own.
+     fn page_bytes(page: usize) -> Vec<u8> {
+         let slice = page_table().pages.get(&page).cloned().expect("known page");
+         View::map(&slice, 1).expect("mapped").bytes().to_vec()

@@ -1,0 +1,179 @@
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -72,7 +72,9 @@
+     /// One build at a time: a build the memory guard put off leaves `made`
+     /// unset (so it is made again), which `OnceLock::get_or_init` alone cannot
+     /// do.
+-    building: Mutex<()>,
++    building: Mutex<()>,
++    // Wake only draws waiting on this PSO, rather than the global queue.
++    completed: (Mutex<()>, Condvar),
+     /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
+     /// memory is not tried again.
+     retry_at: AtomicU64,
+@@ -376,7 +378,8 @@
+             used: AtomicBool::new(false),
+             maker: AtomicU64::new(0),
+             waiters: AtomicU32::new(0),
+-            building: Mutex::new(()),
++            building: Mutex::new(()),
++            completed: (Mutex::new(()), Condvar::new()),
+             retry_at: AtomicU64::new(0),
+             driver_oom: AtomicBool::new(false),
+         }
+@@ -432,9 +435,13 @@
+                 }
+             }
+         }
+-        let (lock, done) = &DONE;
+-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+-        done.notify_all();
++        self.notify_completion();
++    }
++
++    fn notify_completion(&self) {
++        let (lock, done) = &self.completed;
++        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
++        done.notify_all();
+     }
+ }
+ 
+@@ -545,10 +552,7 @@
+     hashes.join("+")
+ }
+ 
+-/// Signalled whenever a worker has made a pipeline.
+-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+-
+-/// Waiting allowed per title frame, over all threads.
++/// Waiting allowed per title frame, over all threads.
+ fn wait_budget() -> Duration {
+     static BUDGET: OnceLock<Duration> = OnceLock::new();
+     *BUDGET.get_or_init(|| {
+@@ -1054,8 +1058,8 @@
+ }
+ 
+ /// Waits for a build or a memory deferral. Returns whether the budget ran out.
+-fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
+-    let (lock, done) = &DONE;
++fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
++    let (lock, done) = &p.completed;
+     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+     // A driver-retry worker can release its claim because another key took the
+     // shared slot. The cooldown can expire before the waiter runs again;
+@@ -1260,7 +1264,10 @@
+ }
+ 
+ fn reserved_workers(asked: Option<usize>, workers: usize) -> usize {
+-    asked.unwrap_or(usize::from(workers >= 4)).min(workers.saturating_sub(1))
++    // Leave a demand lane even on small hosts. Explicit zero restores
++    // maximum speculative throughput.
++    let default = usize::from(workers >= 2) + usize::from(workers >= 12);
++    asked.unwrap_or(default).min(workers.saturating_sub(1))
+ }
+ 
+ /// How long nothing but known slow pipelines must have been queued before
+@@ -1787,9 +1794,9 @@
+                         }
+                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                             drained();
+-                        } else {
+-                            super::library::save_while_busy();
+-                        }
++                        } else {
++                            request_cache_save(false);
++                        }
+                     }
+                 });
+             if let Err(e) = spawned {
+@@ -1858,9 +1865,64 @@
+             "host pipelines all made"
+         );
+     }
+-    super::refused::summary(false);
+-    super::library::save(false);
+-}
++    super::refused::summary(false);
++    request_cache_save(true);
++}
++
++// A bounded, coalescing mailbox keeps cache serialization and disk writes
++// off compilation workers. Idle requests supersede busy requests.
++const SAVE_BUSY: u8 = 1;
++const SAVE_IDLE: u8 = 2;
++static CACHE_SAVE: (Mutex<u8>, Condvar) = (Mutex::new(0), Condvar::new());
++
++fn run_cache_save(flags: u8) {
++    if flags & SAVE_IDLE != 0 {
++        super::library::save(false);
++    } else if flags & SAVE_BUSY != 0 {
++        super::library::save_while_busy();
++    }
++}
++
++fn request_cache_save(idle: bool) {
++    static WRITER: OnceLock<bool> = OnceLock::new();
++    let ready = *WRITER.get_or_init(|| {
++        match std::thread::Builder::new().name("victory-cache-writer".into()).spawn(|| {
++            use windows_sys::Win32::System::Threading::{
++                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
++            };
++            // SAFETY: sets only this writer's thread priority.
++            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
++            let (lock, changed) = &CACHE_SAVE;
++            loop {
++                let flags = {
++                    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
++                    let mut held = changed.wait_while(held, |flags| *flags == 0)
++                        .unwrap_or_else(|e| e.into_inner());
++                    std::mem::take(&mut *held)
++                };
++                if catch_unwind(AssertUnwindSafe(|| run_cache_save(flags))).is_err() {
++                    tracing::warn!("background pipeline cache save panicked");
++                }
++            }
++        }) {
++            Ok(_) => true,
++            Err(e) => {
++                tracing::warn!(error = %e, "cache writer unavailable; saving on compile workers");
++                false
++            }
++        }
++    });
++    let flag = if idle { SAVE_IDLE } else { SAVE_BUSY };
++    if ready {
++        let (lock, changed) = &CACHE_SAVE;
++        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
++        let wake = *held == 0;
++        *held |= flag;
++        if wake { changed.notify_one(); }
++    } else {
++        run_cache_save(flag);
++    }
++}
+ 
+ #[cfg(test)]
+ mod tests {
+@@ -1998,7 +2060,9 @@
+     #[test]
+     fn reserved_worker_policy_respects_explicit_limits() {
+         assert_eq!(reserved_workers(None, 1), 0);
+-        assert_eq!(reserved_workers(None, 3), 0);
++        assert_eq!(reserved_workers(None, 2), 1);
++        assert_eq!(reserved_workers(None, 3), 1);
++        assert_eq!(reserved_workers(None, 12), 2);
+         assert_eq!(reserved_workers(None, 4), 1);
+         assert_eq!(reserved_workers(Some(0), 12), 0);
+         assert_eq!(reserved_workers(Some(99), 4), 3);
+@@ -2055,8 +2119,8 @@
+                 result.send(timed_out).unwrap();
+             });
+             started.recv().unwrap();
+-            let (lock, done) = &DONE;
+-            let _held = lock.lock().unwrap_or_else(|error| error.into_inner());
++            let (lock, done) = &p.completed;
++            let _held = lock.lock().unwrap_or_else(|error| error.into_inner());
+             p.retry_at.store(u64::MAX, Ordering::Relaxed);
+             done.notify_all();
+             drop(_held);

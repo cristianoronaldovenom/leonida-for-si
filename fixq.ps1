@@ -1,5 +1,11 @@
-$p = Join-Path $PSScriptRoot 'leonida\crates\leonida-core\src\graphics.rs'
-$t = [IO.File]::ReadAllText($p) -replace "`r`n", "`n"
+#requires -Version 5.1
+[CmdletBinding()]
+param([string]$SourceRoot = '', [switch]$CheckOnly)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'PC-RepairCommon.ps1')
+$p = Resolve-RepairTarget -SourceRoot $SourceRoot -RelativePath 'crates\leonida-core\src\graphics.rs' -ScriptRoot $PSScriptRoot
+$source = Read-RepairSource -Path $p
+$t = $source.Text
 $pairs = @(
   @('"window_mode = ""3"""', '"window_mode = \"3\""'),
   @('"window_mode = ""full"""', '"window_mode = \"full\""'),
@@ -14,5 +20,5 @@ foreach ($pair in $pairs) {
   if ($n -ne 1) { throw "match count $n for $($pair[0])" }
   $t = $t.Replace($pair[0], $pair[1])
 }
-[IO.File]::WriteAllText($p, ($t -replace "`n", "`r`n"), (New-Object Text.UTF8Encoding($false)))
+Write-RepairSource -Path $p -Source $source -Text $t -CheckOnly:$CheckOnly
 'ok'

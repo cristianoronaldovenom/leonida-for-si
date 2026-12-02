@@ -1,0 +1,132 @@
+diff --git a/crates/victory-gpu/src/host/uav_pool.rs b/crates/victory-gpu/src/host/uav_pool.rs
+--- a/crates/victory-gpu/src/host/uav_pool.rs
++++ b/crates/victory-gpu/src/host/uav_pool.rs
+@@ -13,7 +13,7 @@
+ //! only scratch consumers that overwrite their ranges before reading take from
+ //! it (`Host::uav_buffer` preserves zero-initialized semantics for `Shadow`).
+ 
+-use std::collections::VecDeque;
++use std::collections::BTreeMap;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Mutex, OnceLock};
+ 
+@@ -42,8 +42,28 @@
+ 
+ static UAV_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+ 
+-type RetiredBatch = (u64, Vec<(ID3D12Resource, u64)>);
+-static RETIRED_UAVS: Mutex<VecDeque<RetiredBatch>> = Mutex::new(VecDeque::new());
++// Drop/reset can run on different recording threads, so their fence
++// snapshots need not arrive in order. Index by completion value instead.
++struct RetireQueue<T> {
++    pending: BTreeMap<u64, Vec<T>>,
++}
++impl<T> RetireQueue<T> {
++    const fn new() -> Self { Self { pending: BTreeMap::new() } }
++    fn push(&mut self, fence: u64, values: Vec<T>) {
++        if !values.is_empty() { self.pending.entry(fence).or_default().extend(values); }
++    }
++    fn drain(&mut self, completed: u64) -> Vec<T> {
++        // A lost device's sentinel is not successful completion.
++        if completed == u64::MAX { return Vec::new(); }
++        let mut ready = Vec::new();
++        while self.pending.first_key_value().is_some_and(|(&at, _)| at <= completed) {
++            if let Some((_, batch)) = self.pending.pop_first() { ready.extend(batch); }
++        }
++        ready
++    }
++}
++type RetiredUavs = RetireQueue<(ID3D12Resource, u64)>;
++static RETIRED_UAVS: Mutex<RetiredUavs> = Mutex::new(RetireQueue::new());
+ 
+ /// `[hits, misses, kept_count, kept_bytes, trimmed_bytes]`.
+ pub(crate) static UAV_SPARE_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+@@ -146,33 +166,26 @@
+     if buffers.is_empty() {
+         return;
+     }
+-    if !uav_pool() {
+-        drop(buffers);
+-        return;
+-    }
+-    if started <= finished {
+-        give_uavs(buffers);
+-        return;
+-    }
+-    RETIRED_UAVS
+-        .lock()
+-        .unwrap_or_else(|e| e.into_inner())
+-        .push_back((started, buffers));
++    // Pooling disabled means release after retirement, not release before
++    // a potentially outstanding GPU reference has completed.
++    let mut retired = RETIRED_UAVS.lock().unwrap_or_else(|e| e.into_inner());
++    // Completion may advance between the caller's snapshot and taking the
++    // lock. A concurrent drain either observes this insertion or has already
++    // published its fence through FINISHED.
++    let completed = finished.max(FINISHED.load(Ordering::Acquire));
++    if completed != u64::MAX && started <= completed {
++        drop(retired);
++        give_uavs(buffers);
++    } else {
++        retired.push(started, buffers);
++    }
+ }
+ 
+ /// Drains UAV batches whose in-flight submission fence `finished` has completed.
+ pub(super) fn drain_retired_uavs(finished: u64) {
+-    let ready: Vec<Vec<(ID3D12Resource, u64)>> = {
+-        let mut retired = RETIRED_UAVS.lock().unwrap_or_else(|e| e.into_inner());
+-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+-        if n == 0 {
+-            return;
+-        }
+-        retired.drain(..n).map(|(_, list)| list).collect()
+-    };
+-    for list in ready {
+-        give_uavs(list);
+-    }
++    let ready = RETIRED_UAVS.lock().unwrap_or_else(|e| e.into_inner()).drain(finished);
++    // Recycle as one batch; no driver destruction under the retirement lock.
++    give_uavs(ready);
+ }
+ 
+ fn high_vram_usage() -> (bool, bool) {
+@@ -289,7 +302,37 @@
+     }
+ 
+     #[test]
+-    fn bucket_sizes_are_exact_power_of_two_multiples_up_to_cap() {
++    fn retire_queue_reclaims_out_of_order_fences_and_merges_batches() {
++        let mut queue = RetireQueue::new();
++        queue.push(12, vec![4]);
++        queue.push(3, vec![1]);
++        queue.push(9, vec![3]);
++        queue.push(3, vec![2]);
++        assert!(queue.drain(2).is_empty());
++        assert_eq!(queue.drain(3), vec![1, 2]);
++        assert!(queue.drain(u64::MAX).is_empty());
++        assert_eq!(queue.drain(11), vec![3]);
++        assert_eq!(queue.drain(12), vec![4]);
++        assert!(queue.pending.is_empty());
++    }
++
++    #[test]
++    fn retire_queue_matches_sorted_reference_under_shuffled_arrival() {
++        let mut queue = RetireQueue::new();
++        let mut expected = BTreeMap::<u64, Vec<u64>>::new();
++        for i in 0..4096u64 {
++            let fence = (i * 1297 % 257) + 1;
++            queue.push(fence, vec![i]);
++            expected.entry(fence).or_default().push(i);
++        }
++        for fence in 0..=257 {
++            assert_eq!(queue.drain(fence), expected.remove(&fence).unwrap_or_default());
++        }
++        assert!(queue.pending.is_empty());
++    }
++
++    #[test]
++    fn bucket_sizes_are_exact_power_of_two_multiples_up_to_cap() {
+         assert_eq!(uav_bucket_size(0), 64 << 10);
+         assert_eq!(uav_bucket_size(256), 64 << 10);
+         assert_eq!(uav_bucket_size(64 << 10), 64 << 10);

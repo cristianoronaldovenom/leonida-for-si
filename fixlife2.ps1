@@ -1,5 +1,11 @@
-$p = Join-Path $PSScriptRoot 'leonida\crates\leonida-hle\src\modules\lifecycle.rs'
-$t = [IO.File]::ReadAllText($p) -replace "`r`n", "`n"
+#requires -Version 5.1
+[CmdletBinding()]
+param([string]$SourceRoot = '', [switch]$CheckOnly)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'PC-RepairCommon.ps1')
+$p = Resolve-RepairTarget -SourceRoot $SourceRoot -RelativePath 'crates\leonida-hle\src\modules\lifecycle.rs' -ScriptRoot $PSScriptRoot
+$source = Read-RepairSource -Path $p
+$t = $source.Text
 $start = '/// A console title sizes its window to its render target ('
 $end = "`n#[cfg(test)]`nfn parse_window_limit"
 $i = $t.IndexOf($start); $j = $t.IndexOf($end)
@@ -53,5 +59,5 @@ $new = @(
 ''
 ) -join "`n"
 $t = $t.Substring(0, $i) + $new + $t.Substring($j + 1)
-[IO.File]::WriteAllText($p, ($t -replace "`n", "`r`n"), (New-Object Text.UTF8Encoding($false)))
+Write-RepairSource -Path $p -Source $source -Text $t -CheckOnly:$CheckOnly
 'ok'

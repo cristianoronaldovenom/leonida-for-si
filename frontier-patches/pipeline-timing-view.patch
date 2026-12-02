@@ -1,0 +1,54 @@
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -1632,7 +1632,16 @@
+     slow_ones().as_ref().and_then(|s| s.get(key).copied()).unwrap_or(0)
+ }
+ 
+-/// The title pipeline with `key` took `ms` to make. One listed as slow that
++/// A single consistent timing view for a priority selection. The callback
++/// only examines queue metadata; it must not acquire the timing lock again
++/// or perform driver work. This avoids one mutex acquisition per candidate.
++pub(crate) fn with_slow_times<T>(choose: impl FnOnce(&dyn Fn(&str) -> u64) -> T) -> T {
++    let slow = slow_ones();
++    let lookup = |key: &str| slow.as_ref().and_then(|s| s.get(key).copied()).unwrap_or(0);
++    choose(&lookup)
++}
++
++/// The title pipeline with `key` took `ms` to make. One listed as slow that
+ /// came quickly this time (loaded from the library, or found by the driver's
+ /// cache) leaves the list: listed, it would wait behind the quarter of the
+ /// workers that slow ones may have (`make::slow_limit`) at every start. With
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -1426,7 +1426,7 @@
+         let mut unasked = false;
+         if p.is_none() && !screens_only {
+             if compute_first() && compute_ahead_places().is_none_or(|n| self.compute_now < n) {
+-                p = compute_ahead(&mut self.requested, super::library::slow_ms);
++                p = super::library::with_slow_times(|ms| compute_ahead(&mut self.requested, ms));
+             }
+             if p.is_none() {
+                 p = if most_dropped_first() { most_dropped(&mut self.requested) } else { newest(&mut self.requested) }
+@@ -1440,9 +1440,9 @@
+             }
+             if p.is_none() && free && !asked_only && self.slow_now < slow_limit {
+                 p = if hits_first() {
+-                    shortest(&mut self.slow, super::library::slow_ms, compute_free)
++                    super::library::with_slow_times(|ms| shortest(&mut self.slow, ms, compute_free))
+                 } else if longest_first() {
+-                    longest(&mut self.slow, super::library::slow_ms, compute_free)
++                    super::library::with_slow_times(|ms| longest(&mut self.slow, ms, compute_free))
+                 } else {
+                     unclaimed(&mut self.slow)
+                 };
+@@ -1582,7 +1582,7 @@
+     if !quick_first() || p.graphics.is_some() {
+         return p;
+     }
+-    quicker(list, p, super::library::slow_ms)
++    super::library::with_slow_times(|ms| quicker(list, p, ms))
+ }
+ 
+ fn quicker(list: &mut VecDeque<Arc<Pending>>, p: Arc<Pending>, ms: impl Fn(&str) -> u64) -> Arc<Pending> {

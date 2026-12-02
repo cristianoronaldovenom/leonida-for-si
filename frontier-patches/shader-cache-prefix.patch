@@ -1,0 +1,56 @@
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -129,7 +129,9 @@
+     // The view heap's null slot differs by host GPU: a translation cached
+     // without the clamp must not be served (`host_settings` below).
+     crate::descriptor::host::probe_view_limit();
+-    static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
++    // Keep the invariant prefix in BLAKE3's incremental state. Clone it for
++    // each lookup, then append the live settings exactly as before.
++    static FIXED: OnceLock<blake3::Hasher> = OnceLock::new();
+     let fixed = FIXED.get_or_init(|| {
+         let limit = victory_shader::emit::loop_limit();
+         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
+@@ -208,10 +210,11 @@
+                 bytes.extend_from_slice(b"VICTORY_HW_RT_LIFT=0\0");
+             }
+         }
+-        bytes
+-    });
+-    let mut hash = blake3::Hasher::new();
+-    hash.update(fixed);
++        let mut hash = blake3::Hasher::new();
++        hash.update(&bytes);
++        hash
++    });
++    let mut hash = fixed.clone();
+     if let Some(knee) = victory_shader::emit::particle_knee() {
+         hash.update(b"VICTORY_PARTICLE_KNEE");
+         hash.update(&knee.to_bits().to_le_bytes());
+@@ -720,7 +723,24 @@
+ mod tests {
+     use super::*;
+ 
+-    fn shader() -> HostShader {
++    #[test]
++    fn cloned_prefix_preserves_streaming_hash_keys() {
++        for size in [0, 63, 64, 65, 1023, 1024, 1025, 4096] {
++            let prefix = vec![0x5a; size];
++            let mut cached = blake3::Hasher::new();
++            cached.update(&prefix);
++            for suffix in [b"".as_slice(), b"gpu-a", b"gpu-b", b"live setting"] {
++                let mut reused = cached.clone();
++                reused.update(suffix);
++                let mut original = blake3::Hasher::new();
++                original.update(&prefix);
++                original.update(suffix);
++                assert_eq!(reused.finalize(), original.finalize());
++            }
++        }
++    }
++
++    fn shader() -> HostShader {
+         HostShader {
+             ray_queries: Default::default(),
+             stage: HwStage::Ps,

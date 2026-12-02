@@ -1,0 +1,150 @@
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -605,12 +605,19 @@
+     size >= least && size < 1 << 30
+ }
+ 
+-fn reserve_card_copy_bytes(bytes: &AtomicU64, size: u64, most: u64) -> bool {
++#[cfg(test)]
++#[test]
++fn reservation_does_not_wrap_or_change_counter_on_refusal() {
++    let bytes = AtomicU64::new(u64::MAX - 7);
++    assert!(!take_under(&bytes, 8, u64::MAX));
++    assert_eq!(bytes.load(Ordering::Acquire), u64::MAX - 7);
++    assert!(take_under(&bytes, 7, u64::MAX));
++    assert!(!take_under(&bytes, 1, u64::MAX));
++    assert_eq!(bytes.load(Ordering::Acquire), u64::MAX);
++}
++
++fn reserve_card_copy_bytes(bytes: &AtomicU64, size: u64, most: u64) -> bool {
+-    if bytes.fetch_add(size, Ordering::Relaxed) + size > most {
+-        bytes.fetch_sub(size, Ordering::Relaxed);
+-        return false;
+-    }
+-    true
++    take_under(bytes, size, most)
+ }
+ 
+ /// Whether a title buffer's copy of `size` bytes is to have a device-local side, before one is
+@@ -863,11 +870,10 @@
+ 
+ /// Adds `len` to `counter` if the sum stays within `most`; otherwise leaves it as it was.
+ fn take_under(counter: &AtomicU64, len: u64, most: u64) -> bool {
+-    if counter.fetch_add(len, Ordering::Relaxed) + len > most {
+-        counter.fetch_sub(len, Ordering::Relaxed);
+-        return false;
+-    }
+-    true
++    // Failed requests must not transiently inflate the visible counter.
++    counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
++        used.checked_add(len).filter(|&next| next <= most)
++    }).is_ok()
+ }
+ 
+ /// A buffer in the card's memory for a window of `size` bytes, if it is to
+@@ -982,8 +988,7 @@
+     {
+         return None;
+     }
+-    if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+-        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
++    if !take_under(&WINDOW_MAPPED_BYTES, size, most) {
+         return None;
+     }
+     let made = host.mapped_card_buffer(size, true);
+@@ -1030,8 +1035,7 @@
+         WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
+         return None;
+     }
+-    if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+-        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
++    if !take_under(&WINDOW_CARD_BYTES, size, most) {
+         WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+         WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
+         return None;
+@@ -4562,8 +4566,7 @@
+     {
+         return None;
+     }
+-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
+-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
++    if !take_under(&CARD_BYTES[0], size, most) {
+         return None;
+     }
+     let made = host.mapped_card_buffer(size, true);
+diff --git a/crates/victory-gpu/src/host/upq.rs b/crates/victory-gpu/src/host/upq.rs
+--- a/crates/victory-gpu/src/host/upq.rs
++++ b/crates/victory-gpu/src/host/upq.rs
+@@ -50,7 +50,27 @@
+ // Bound allocator/list objects too, not only their bounce buffers.
+ const RETAINED_SLOTS: usize = 32;
+ static ACTIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+-const MAX_ACTIVE: u64 = 512 << 20;
++const MAX_ACTIVE: u64 = 512 << 20;
++const MIN_ACTIVE: u64 = 64 << 20;
++
++// Device-local bounce buffers compete with textures and render targets.
++// This soft active limit is based on actual DXGI budget, not advertised VRAM.
++fn adaptive_limit(configured: u64, budget: u64, used: u64, allocation: u64) -> u64 {
++    if budget == 0 { return configured; }
++    let ceiling = budget / 10 * 9;
++    // Existing pooled buffers are already included in DXGI usage. Only
++    // a new allocation needs extra headroom. At the pressure ceiling,
++    // keep all optional copies on DIRECT, including pooled ones.
++    if used >= ceiling || allocation > ceiling.saturating_sub(used) {
++        return 0;
++    }
++    configured.min((budget / 16).max(MIN_ACTIVE))
++}
++
++fn adaptive_copy() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("FRONTIER_COPY_ADAPTIVE").is_some_and(|v| v == "1"))
++}
+ 
+ fn active_limit() -> u64 {
+     static LIMIT: OnceLock<u64> = OnceLock::new();
+@@ -176,7 +196,17 @@
+     let capacity = best.and_then(|i| q.free[i].bounce.as_ref().map(|b| b.1))
+         .filter(|&bytes| bytes >= total).unwrap_or_else(|| bounce_size(total));
+     // No GPU allocation or slot removal when the live budget is exhausted.
+-    let reservation = Reservation::take(&ACTIVE_BYTES, capacity, active_limit())?;
++    let reused = best.and_then(|i| q.free[i].bounce.as_ref()).is_some_and(|b| b.1 >= total);
++    // A growing slot is charged the full new allocation conservatively;
++    // only an unchanged, already-resident buffer has zero allocation cost.
++    let allocation = if reused { 0 } else { capacity };
++    let configured = active_limit();
++    let limit = if adaptive_copy() {
++        host.video_memory().map_or(configured, |[budget, used, ..]| adaptive_limit(configured, budget, used, allocation))
++    } else { configured };
++    // No speculative allocation while the remaining budget is exhausted.
++    // DIRECT fallback still preserves the original upload semantics.
++    let reservation = Reservation::take(&ACTIVE_BYTES, capacity, limit)?;
+     // SAFETY: free slots have completed their drawing fence; caller retains sources.
+     let made = unsafe {
+         (|| -> windows::core::Result<Slot> {
+@@ -308,7 +338,22 @@
+     use super::*;
+ 
+     #[test]
+-    fn active_reservations_follow_lifetime_and_reject_oversubscription() {
++    fn adaptive_copy_limit_respects_budget_and_configured_cap() {
++        const MIB: u64 = 1 << 20;
++        assert_eq!(adaptive_limit(512 * MIB, 4096 * MIB, 0, 256 * MIB), 256 * MIB);
++        assert_eq!(adaptive_limit(128 * MIB, 8192 * MIB, 0, 64 * MIB), 128 * MIB);
++        assert_eq!(adaptive_limit(512 * MIB, 4096 * MIB, 4096 * MIB, 0), 0);
++        // 50 MiB headroom; reusing an existing 64 MiB slot is safe,
++        // whereas a fresh 64 MiB allocation is refused.
++        assert_eq!(adaptive_limit(512 * MIB, 1000 * MIB, 850 * MIB, 0), 64 * MIB);
++        assert_eq!(adaptive_limit(512 * MIB, 1000 * MIB, 850 * MIB, 64 * MIB), 0);
++        assert_eq!(adaptive_limit(512 * MIB, 1000 * MIB, 850 * MIB, 50 * MIB), 64 * MIB);
++        assert_eq!(adaptive_limit(512 * MIB, 1000 * MIB, 900 * MIB, 0), 0);
++        assert_eq!(adaptive_limit(32 * MIB, 0, 0, 32 * MIB), 32 * MIB);
++    }
++
++    #[test]
++    fn active_reservations_follow_lifetime_and_reject_oversubscription() {
+         let active = AtomicU64::new(0);
+         let a = Reservation::take(&active, 4, 8).unwrap();
+         let b = Reservation::take(&active, 4, 8).unwrap();

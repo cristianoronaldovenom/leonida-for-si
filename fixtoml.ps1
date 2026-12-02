@@ -1,5 +1,11 @@
-$p = Join-Path $PSScriptRoot 'leonida\leonida.example.toml'
-$t = [IO.File]::ReadAllText($p) -replace "`r`n", "`n"
+#requires -Version 5.1
+[CmdletBinding()]
+param([string]$SourceRoot = '', [switch]$CheckOnly)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'PC-RepairCommon.ps1')
+$p = Resolve-RepairTarget -SourceRoot $SourceRoot -RelativePath 'leonida.example.toml' -ScriptRoot $PSScriptRoot
+$source = Read-RepairSource -Path $p
+$t = $source.Text
 $old = "# card_rehash_runs = true      # LEONIDA_CARD_REHASH_RUNS`n"
 if (([regex]::Matches($t, [regex]::Escape($old))).Count -ne 1) { throw 'anchor' }
 $ins = @(
@@ -11,5 +17,5 @@ $ins = @(
 '# resolution = "native"        # LEONIDA_RESOLUTION: native | desktop | WIDTHxHEIGHT'
 ) -join "`n"
 $t = $t.Replace($old, $old + $ins + "`n")
-[IO.File]::WriteAllText($p, ($t -replace "`n", "`r`n"), (New-Object Text.UTF8Encoding($false)))
+Write-RepairSource -Path $p -Source $source -Text $t -CheckOnly:$CheckOnly
 'ok'
