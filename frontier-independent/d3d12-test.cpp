@@ -64,15 +64,20 @@ struct Slot {
     std::optional<Ticket> readback_ticket;
 };
 int main(int argc,char** argv) {
-    const bool hardware=argc==2 && std::string_view(argv[1])=="--hardware";
-    if(argc>2 || (argc==2 && !hardware)) return 2;
+    bool hardware=false, reduce_waits=true;
+    for(int i=1;i<argc;++i) {
+        auto arg=std::string_view(argv[i]);
+        if(arg=="--hardware") hardware=true;
+        else if(arg=="--legacy-waits") reduce_waits=false;
+        else return 2;
+    }
     ComPtr<IDXGIFactory4> factory;
     check(CreateDXGIFactory2(0,IID_PPV_ARGS(&factory)),"DXGI");
     ComPtr<IDXGIAdapter> warp;
     if(!hardware) check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)),"WARP");
     ComPtr<ID3D12Device> device;
     check(D3D12CreateDevice(warp.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&device)),"device");
-    Executor executor(device.Get(),16ull<<20);
+    Executor executor(device.Get(),16ull<<20,reduce_waits);
     std::array<Slot,slots> resources;
     D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{};
     rtv_desc.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV; rtv_desc.NumDescriptors=slots;
@@ -191,8 +196,9 @@ float4 pixel(float4 pos : SV_Position) : SV_Target {
         D3D12_RANGE written{};
         s.readback->Unmap(0,&written);
     };
-    auto submit=[&](Queue q,std::initializer_list<Use> uses,auto&& record) {
-        auto out=executor.submit(q,{uses.begin(),uses.size()},{},std::forward<decltype(record)>(record));
+    auto submit=[&](Queue q,std::initializer_list<Use> uses,auto&& record,
+                    std::span<const Ticket> deps={}) {
+        auto out=executor.submit(q,{uses.begin(),uses.size()},deps,std::forward<decltype(record)>(record));
         if(out.result!=Result::submitted) {std::cerr<<"Unexpected scheduler refusal\n";std::exit(1);}
         return out.plan->signal;
     };
@@ -210,7 +216,7 @@ float4 pixel(float4 pos : SV_Position) : SV_Target {
         for(unsigned k=0;k<words;++k) data[k]=pattern(round,k);
         D3D12_RANGE written{0,static_cast<SIZE_T>(bytes)};
         s.upload->Unmap(0,&written); s.round=round;
-        submit(Queue::copy,{{s.upload_id,Access::read},{s.input_id,Access::write}},[&](auto* copy) {
+        const auto uploaded=submit(Queue::copy,{{s.upload_id,Access::read},{s.input_id,Access::write}},[&](auto* copy) {
             transition(copy,s.input.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
             copy->CopyBufferRegion(s.input.Get(),0,s.upload.Get(),0,bytes);
             transition(copy,s.input.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON);
@@ -247,19 +253,27 @@ float4 pixel(float4 pos : SV_Position) : SV_Target {
             direct->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
             transition(direct,s.image.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
             transition(direct,s.output.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
-        });
+        },std::span(&uploaded,1));
+        // The explicit upload dependency is transitive through COMPUTE.
+        // On the last use of each slot, abandon external references
+        // immediately; the executor retains them through native fences.
+        if(round>rounds-slots) {
+            if(!executor.defer_retire(s.upload_id)||!executor.defer_retire(s.input_id)||
+               !executor.defer_retire(s.output_id)||!executor.defer_retire(s.image_id)) return 1;
+            s.upload.Reset(); s.input.Reset(); s.output.Reset(); s.image.Reset();
+        }
     }
     executor.drain();
+    if(executor.pending_retirements()!=0) return 1;
     for(auto& s:resources) {
         verify(s);
-        if(!executor.retire(s.upload_id)||!executor.retire(s.input_id)||
-           !executor.retire(s.output_id)||!executor.retire(s.image_id)||
-           !executor.retire(s.readback_id)) return 1;
+        if(!executor.retire(s.readback_id)) return 1;
     }
     if(executor.bytes()!=0) return 1;
     check(device->GetDeviceRemovedReason(),"device status");
     auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count();
-    std::cout<<(hardware?"Hardware":"WARP")<<": "<<rounds*3<<" native queue submissions, "
+    std::cout<<(hardware?"Hardware":"WARP")<<(reduce_waits?" reduced":" legacy")
+        <<": "<<rounds*3<<" native queue submissions, "
         <<rounds*words<<" verified rendered pixels, "<<ms<<" ms, "<<executor.gpu_waits()
         <<" GPU waits, "<<executor.slot_waits()<<" allocator waits (fixture, not FPS)\n";
 }

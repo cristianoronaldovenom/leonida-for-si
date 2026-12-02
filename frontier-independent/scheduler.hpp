@@ -30,6 +30,7 @@ class Scheduler {
         std::optional<Ticket> writer;
         uint64_t staging_epoch = 0;
         size_t staging_index = 0;
+        bool retiring = false;
     };
     struct Staged { Record* record; Access access; };
     std::unordered_map<uint64_t, Record> resources_;
@@ -75,6 +76,15 @@ public:
         resources_.emplace(id, Record{generation, bytes, {}, {}, {}});
         generation_ = generation; bytes_ += bytes;
         return Resource{id, generation};
+    }
+    // Close a handle to future submissions immediately, but preserve
+    // all outstanding hazards and its byte reservation until retirement.
+    bool defer_retire(Resource r) {
+        auto it=resources_.find(r.id);
+        if(poisoned_ || it==resources_.end() || it->second.generation!=r.generation ||
+           it->second.retiring) return false;
+        it->second.retiring=true;
+        return true;
     }
     bool retire(Resource r) {
         auto it = resources_.find(r.id);
@@ -125,6 +135,7 @@ public:
         for (auto use : uses) {
             auto it = resources_.find(use.resource.id);
             if (it == resources_.end() || it->second.generation != use.resource.generation ||
+                it->second.retiring ||
                 (use.access != Access::read && use.access != Access::write)) return {Result::invalid, {}};
             auto& record = it->second;
             if (record.staging_epoch != epoch_) {

@@ -52,6 +52,18 @@ int main() {
     assert(bounded.observe(bounded.sent()));
     assert(bounded.retire(x));
     assert(bounded.register_resource(11,1));
+    Scheduler deferred({2,2,2},64);
+    auto retired=*deferred.register_resource(1,64);
+    Use write_retired{retired,Access::write};
+    assert(deferred.submit(Queue::copy,std::span(&write_retired,1),{},ok).result==Result::submitted);
+    assert(deferred.defer_retire(retired));
+    assert(!deferred.defer_retire(retired));
+    assert(!deferred.retire(retired));
+    assert(deferred.bytes()==64 && !deferred.register_resource(2,1));
+    assert(deferred.submit(Queue::direct,std::span(&write_retired,1),{},ok).result==Result::invalid);
+    assert(deferred.observe({0,0,1}));
+    assert(deferred.retire(retired) && deferred.bytes()==0);
+    assert(deferred.register_resource(1,64)->generation!=retired.generation);
     Scheduler exception({1,1,1},10);
     try {
         exception.submit(Queue::direct,{},{},[](const Plan&)->bool{throw std::runtime_error("backend");});

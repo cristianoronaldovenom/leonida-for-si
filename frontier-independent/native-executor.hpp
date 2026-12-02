@@ -86,10 +86,27 @@ class Executor {
     ComPtr<ID3D12Device> device_;
     std::unordered_map<uint64_t,ComPtr<ID3D12Resource>> owned_;
     std::unordered_set<ID3D12Resource*> identities_;
+    std::vector<Resource> deferred_;
     uint64_t gpu_waits_=0, slot_waits_=0;
+    void release_registered(Resource resource) {
+        auto it=owned_.find(resource.id);
+        if(it==owned_.end()) std::exit(1);
+        identities_.erase(it->second.Get());
+        owned_.erase(it);
+    }
+    void collect_deferred() {
+        // Called only after actual progress or when a handle is closed.
+        // Swap-removal does not allocate or move COM resources.
+        for(size_t i=0;i<deferred_.size();) {
+            if(!scheduler_.retire(deferred_[i])) {++i;continue;}
+            release_registered(deferred_[i]);
+            deferred_[i]=deferred_.back();
+            deferred_.pop_back();
+        }
+    }
 public:
-    explicit Executor(ID3D12Device* device, uint64_t budget)
-        : scheduler_({slots,slots,slots},budget),device_(device) {
+    explicit Executor(ID3D12Device* device, uint64_t budget, bool reduce_waits=true)
+        : scheduler_({slots,slots,slots},budget,65536,reduce_waits),device_(device) {
         for(unsigned q=0;q<queues;++q) lanes_[q].init(device,types[q]);
     }
     Executor(const Executor&)=delete;
@@ -120,14 +137,27 @@ public:
         return {};
     }
     bool retire(Resource resource) {
+        // An explicitly deferred handle belongs to the collector.
         observe();
         if(!scheduler_.retire(resource)) return false;
-        auto it=owned_.find(resource.id);
-        if(it==owned_.end()) std::exit(1);
-        identities_.erase(it->second.Get());
-        owned_.erase(it);
+        release_registered(resource);
+        std::erase_if(deferred_,[&](Resource x){
+            return x.id==resource.id && x.generation==resource.generation;
+        });
         return true;
     }
+    bool defer_retire(Resource resource) {
+        observe();
+        // Grow tracking memory before changing the scheduler state.
+        deferred_.push_back(resource);
+        if(!scheduler_.defer_retire(resource)) {
+            deferred_.pop_back();
+            return false;
+        }
+        collect_deferred();
+        return true;
+    }
+    size_t pending_retirements() const { return deferred_.size(); }
     uint64_t bytes() const { return scheduler_.bytes(); }
     uint64_t gpu_waits() const { return gpu_waits_; }
     uint64_t slot_waits() const { return slot_waits_; }
@@ -135,9 +165,11 @@ public:
     Values observe() {
         Values done{};
         for(unsigned q=0;q<queues;++q) done[q]=lanes_[q].completed();
+        const auto before=scheduler_.completed();
         if(!scheduler_.observe(done)) {
             std::cerr<<"Invalid fence snapshot or poisoned execution\n"; std::exit(1);
         }
+        if(before!=done && !deferred_.empty()) collect_deferred();
         return done;
     }
     void wait(Ticket ticket) {

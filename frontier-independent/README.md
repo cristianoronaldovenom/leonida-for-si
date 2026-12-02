@@ -17,3 +17,7 @@ The DIRECT lane now performs a real fullscreen graphics draw using a pixel shade
 ## Exact-ticket causal wait reduction
 
 The scheduler now stores a bounded causal vector for each in-flight ticket and for each queue tail. It removes a cross-queue wait only when another retained dependency or the queue's own FIFO history provably orders it. The exact ticket ring is sized to the admission limit, and no live ticket can be overwritten. Limits are capped at 65,536 submissions per queue. The default enables reduction; the constructor's final boolean restores the original direct-wait policy for A/B checks. Tests compare wait counts on the same deterministic 4,000-submission stream, check older tickets against newer ones and exercise 1,000 ring wraps. This reduces submitted wait operations; it does not establish a gameplay FPS increase.
+
+## Deferred GPU resource release and native A/B
+
+Closing a resource handle now prohibits new submissions while the executor retains native COM ownership and budget reservations until the exact required fences complete. Completed objects are collected only on fence progress or closure, without a synchronous per-resource wait. The fixture releases its caller references on the final in-flight frame of each slot and verifies the pixels after draining. It also supplies a redundant explicit upload dependency to DIRECT and accepts --legacy-waits for native A/B measurement. WARP timing is not physical GPU performance.
