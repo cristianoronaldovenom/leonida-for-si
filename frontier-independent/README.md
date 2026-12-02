@@ -21,3 +21,7 @@ The scheduler now stores a bounded causal vector for each in-flight ticket and f
 ## Deferred GPU resource release and native A/B
 
 Closing a resource handle now prohibits new submissions while the executor retains native COM ownership and budget reservations until the exact required fences complete. Completed objects are collected only on fence progress or closure, without a synchronous per-resource wait. The fixture releases its caller references on the final in-flight frame of each slot and verifies the pixels after draining. It also supplies a redundant explicit upload dependency to DIRECT and accepts --legacy-waits for native A/B measurement. WARP timing is not physical GPU performance.
+
+## Native command batching
+
+The executor supports bounded same-queue batches of up to 64 tasks and 4,096 declared accesses, with reusable scratch. One command list records ordered callbacks, one union hazard plan covers the whole batch, and one fence signal protects its resources. Tasks that need intermediate externally observable completion must not be batched. A new --batch=3 fixture runs the same 36 original draws in groups of three and verifies every pixel, asserting 36 native execution calls rather than 108 while recording 108 tasks. This reduces driver submissions, but grouping may increase individual-frame latency or reduce overlap; physical throughput must be measured. Default fixture remains single-frame mode. Invalid batch handles must not invoke callbacks or advance fences.

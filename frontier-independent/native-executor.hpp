@@ -87,7 +87,8 @@ class Executor {
     std::unordered_map<uint64_t,ComPtr<ID3D12Resource>> owned_;
     std::unordered_set<ID3D12Resource*> identities_;
     std::vector<Resource> deferred_;
-    uint64_t gpu_waits_=0, slot_waits_=0;
+    std::vector<Use> batch_uses_;
+    uint64_t gpu_waits_=0, slot_waits_=0, execute_calls_=0, recorded_tasks_=0;
     void release_registered(Resource resource) {
         auto it=owned_.find(resource.id);
         if(it==owned_.end()) std::exit(1);
@@ -161,6 +162,31 @@ public:
     uint64_t bytes() const { return scheduler_.bytes(); }
     uint64_t gpu_waits() const { return gpu_waits_; }
     uint64_t slot_waits() const { return slot_waits_; }
+    uint64_t execute_calls() const { return execute_calls_; }
+    uint64_t recorded_tasks() const { return recorded_tasks_; }
+    // Same-queue tasks with no externally visible intermediate fence.
+    // All declared hazards are unioned before recording. Dependencies
+    // apply to the entire batch; callbacks retain original task order and
+    // are responsible for barriers between their own commands.
+    template<class Record>
+    Outcome submit_batch(Queue queue,std::span<const std::span<const Use>> tasks,
+                         std::span<const Ticket> dependencies,Record&& record) {
+        constexpr size_t max_tasks=64, max_uses=4096;
+        if(tasks.empty()||tasks.size()>max_tasks) return {Result::invalid,{}};
+        size_t count=0;
+        for(auto task:tasks) {
+            if(task.size()>max_uses-count) return {Result::invalid,{}};
+            count+=task.size();
+        }
+        batch_uses_.clear();
+        batch_uses_.reserve(count);
+        for(auto task:tasks) batch_uses_.insert(batch_uses_.end(),task.begin(),task.end());
+        auto result=submit(queue,batch_uses_,dependencies,[&](ID3D12GraphicsCommandList* list){
+            for(size_t i=0;i<tasks.size();++i) record(list,i);
+        });
+        if(result.result==Result::submitted) recorded_tasks_+=tasks.size()-1;
+        return result;
+    }
     Values sent() const { return scheduler_.sent(); }
     Values observe() {
         Values done{};
@@ -210,6 +236,8 @@ public:
             lane.queue->ExecuteCommandLists(1,lists);
             check(lane.queue->Signal(lane.fence.Get(),plan.signal.value),"queue signal");
             lane.last[slot]=plan.signal.value;
+            ++execute_calls_;
+            ++recorded_tasks_;
             return true;
         });
         return out;

@@ -65,10 +65,12 @@ struct Slot {
 };
 int main(int argc,char** argv) {
     bool hardware=false, reduce_waits=true;
+    unsigned batch_size=1;
     for(int i=1;i<argc;++i) {
         auto arg=std::string_view(argv[i]);
         if(arg=="--hardware") hardware=true;
         else if(arg=="--legacy-waits") reduce_waits=false;
+        else if(arg=="--batch=3") batch_size=3;
         else return 2;
     }
     ComPtr<IDXGIFactory4> factory;
@@ -196,43 +198,66 @@ float4 pixel(float4 pos : SV_Position) : SV_Target {
         D3D12_RANGE written{};
         s.readback->Unmap(0,&written);
     };
-    auto submit=[&](Queue q,std::initializer_list<Use> uses,auto&& record,
+    // Invalid batches must not record any work or advance a native fence.
+    bool invalid_recorded=false;
+    const Use invalid_use{{UINT64_MAX,1},Access::read};
+    const std::span<const Use> invalid_task[]={std::span(&invalid_use,1)};
+    auto rejected=executor.submit_batch(Queue::direct,invalid_task,{},[&](auto*,size_t){
+        invalid_recorded=true;
+    });
+    if(rejected.result!=Result::invalid||invalid_recorded||executor.sent()!=Values{}) return 1;
+    auto submit=[&](Queue q,auto& uses,unsigned count,auto&& record,
                     std::span<const Ticket> deps={}) {
-        auto out=executor.submit(q,{uses.begin(),uses.size()},deps,std::forward<decltype(record)>(record));
+        std::array<std::span<const Use>,slots> tasks{};
+        for(unsigned i=0;i<count;++i) tasks[i]=uses[i];
+        auto out=executor.submit_batch(q,std::span(tasks.data(),count),deps,
+                                     std::forward<decltype(record)>(record));
         if(out.result!=Result::submitted) {std::cerr<<"Unexpected scheduler refusal\n";std::exit(1);}
         return out.plan->signal;
     };
     auto began=std::chrono::steady_clock::now();
-    for(unsigned round=1;round<=rounds;++round) {
-        const unsigned i=(round-1)%slots;
-        auto& s=resources[i];
-        // CPU waits only when recycling a slot, not between queue stages.
-        if(s.readback_ticket) executor.wait(*s.readback_ticket);
-        verify(s);
-        D3D12_RANGE read{};
-        void* ptr=nullptr;
-        check(s.upload->Map(0,&read,&ptr),"upload map");
-        auto* data=static_cast<uint32_t*>(ptr);
-        for(unsigned k=0;k<words;++k) data[k]=pattern(round,k);
-        D3D12_RANGE written{0,static_cast<SIZE_T>(bytes)};
-        s.upload->Unmap(0,&written); s.round=round;
-        const auto uploaded=submit(Queue::copy,{{s.upload_id,Access::read},{s.input_id,Access::write}},[&](auto* copy) {
+    for(unsigned first=1;first<=rounds;first+=batch_size) {
+        const unsigned count=std::min(batch_size,rounds-first+1);
+        std::array<Slot*,slots> batch{};
+        std::array<std::array<Use,2>,slots> uploads{}, computes{};
+        std::array<std::array<Use,3>,slots> draws{};
+        for(unsigned j=0;j<count;++j) {
+            const unsigned round=first+j;
+            auto& s=resources[(round-1)%slots];
+            batch[j]=&s;
+            if(s.readback_ticket) executor.wait(*s.readback_ticket);
+            verify(s);
+            D3D12_RANGE read{};
+            void* ptr=nullptr;
+            check(s.upload->Map(0,&read,&ptr),"upload map");
+            auto* data=static_cast<uint32_t*>(ptr);
+            for(unsigned k=0;k<words;++k) data[k]=pattern(round,k);
+            D3D12_RANGE written{0,static_cast<SIZE_T>(bytes)};
+            s.upload->Unmap(0,&written); s.round=round;
+            uploads[j]={Use{s.upload_id,Access::read},Use{s.input_id,Access::write}};
+            computes[j]={Use{s.input_id,Access::read},Use{s.output_id,Access::write}};
+            draws[j]={Use{s.output_id,Access::read},Use{s.image_id,Access::write},
+                      Use{s.readback_id,Access::write}};
+        }
+        const auto uploaded=submit(Queue::copy,uploads,count,[&](auto* copy,size_t j) {
+            auto& s=*batch[j];
             transition(copy,s.input.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
             copy->CopyBufferRegion(s.input.Get(),0,s.upload.Get(),0,bytes);
             transition(copy,s.input.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON);
         });
-        submit(Queue::compute,{{s.input_id,Access::read},{s.output_id,Access::write}},[&](auto* compute) {
-        transition(compute,s.input.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        transition(compute,s.output.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        compute->SetPipelineState(pso.Get()); compute->SetComputeRootSignature(root.Get());
-        compute->SetComputeRootShaderResourceView(0,s.input->GetGPUVirtualAddress());
-        compute->SetComputeRootUnorderedAccessView(1,s.output->GetGPUVirtualAddress());
-        compute->Dispatch(words/64,1,1);
-        transition(compute,s.output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
-        transition(compute,s.input.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+        submit(Queue::compute,computes,count,[&](auto* compute,size_t j) {
+            auto& s=*batch[j];
+            transition(compute,s.input.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(compute,s.output.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            compute->SetPipelineState(pso.Get()); compute->SetComputeRootSignature(root.Get());
+            compute->SetComputeRootShaderResourceView(0,s.input->GetGPUVirtualAddress());
+            compute->SetComputeRootUnorderedAccessView(1,s.output->GetGPUVirtualAddress());
+            compute->Dispatch(words/64,1,1);
+            transition(compute,s.output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
+            transition(compute,s.input.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
         });
-        s.readback_ticket=submit(Queue::direct,{{s.output_id,Access::read},
-            {s.image_id,Access::write},{s.readback_id,Access::write}},[&](auto* direct) {
+        auto rendered=submit(Queue::direct,draws,count,[&](auto* direct,size_t j) {
+            auto& s=*batch[j];
             transition(direct,s.output.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             transition(direct,s.image.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET);
             direct->SetPipelineState(graphics_pso.Get());
@@ -254,15 +279,18 @@ float4 pixel(float4 pos : SV_Position) : SV_Target {
             transition(direct,s.image.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
             transition(direct,s.output.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
         },std::span(&uploaded,1));
-        // The explicit upload dependency is transitive through COMPUTE.
-        // On the last use of each slot, abandon external references
-        // immediately; the executor retains them through native fences.
-        if(round>rounds-slots) {
-            if(!executor.defer_retire(s.upload_id)||!executor.defer_retire(s.input_id)||
-               !executor.defer_retire(s.output_id)||!executor.defer_retire(s.image_id)) return 1;
-            s.upload.Reset(); s.input.Reset(); s.output.Reset(); s.image.Reset();
+        for(unsigned j=0;j<count;++j) {
+            auto& s=*batch[j];
+            s.readback_ticket=rendered;
+            if(s.round>rounds-slots) {
+                if(!executor.defer_retire(s.upload_id)||!executor.defer_retire(s.input_id)||
+                   !executor.defer_retire(s.output_id)||!executor.defer_retire(s.image_id)) return 1;
+                s.upload.Reset(); s.input.Reset(); s.output.Reset(); s.image.Reset();
+            }
         }
     }
+    const uint64_t expected_calls=3*((rounds+batch_size-1)/batch_size);
+    if(executor.execute_calls()!=expected_calls||executor.recorded_tasks()!=rounds*3) return 1;
     executor.drain();
     if(executor.pending_retirements()!=0) return 1;
     for(auto& s:resources) {
@@ -273,7 +301,8 @@ float4 pixel(float4 pos : SV_Position) : SV_Target {
     check(device->GetDeviceRemovedReason(),"device status");
     auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count();
     std::cout<<(hardware?"Hardware":"WARP")<<(reduce_waits?" reduced":" legacy")
-        <<": "<<rounds*3<<" native queue submissions, "
+        <<": "<<executor.execute_calls()<<" native queue submissions, "
+        <<executor.recorded_tasks()<<" recorded tasks, batch "<<batch_size<<", "
         <<rounds*words<<" verified rendered pixels, "<<ms<<" ms, "<<executor.gpu_waits()
         <<" GPU waits, "<<executor.slot_waits()<<" allocator waits (fixture, not FPS)\n";
 }
