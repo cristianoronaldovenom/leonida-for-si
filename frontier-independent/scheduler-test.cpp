@@ -17,9 +17,9 @@ int main() {
     auto c = submit(Queue::compute, {{a,Access::read},{b,Access::write}});
     assert(c.plan->waits[2] == 1);
     auto d = submit(Queue::direct, {{a,Access::read},{b,Access::read}});
-    assert(d.plan->waits[1] == 1 && d.plan->waits[2] == 1);
+    assert(d.plan->waits[1] == 1 && d.plan->waits[2] == 0);
     auto e = submit(Queue::copy, {{a,Access::read},{a,Access::write}});
-    assert(e.plan->waits[0] == 1 && e.plan->waits[1] == 1);
+    assert(e.plan->waits[0] == 1 && e.plan->waits[1] == 0);
     assert(!s.retire(a));
     assert(s.observe(s.sent()));
     assert(s.retire(a));
@@ -62,9 +62,36 @@ int main() {
     assert(!lost.observe({0,UINT64_MAX,0}) && lost.poisoned());
     // Randomized dependency oracle: each conflicting previous operation
     // must be ordered transitively before this one, with queue FIFO edges.
+    // An older compute ticket must not inherit the dependencies of a
+    // newer compute ticket. Independent waits must both remain.
+    Scheduler exact({2,2,2},64);
+    auto c1=exact.submit(Queue::compute,{},{},ok).plan->signal;
+    auto p1=exact.submit(Queue::copy,{},{},ok).plan->signal;
+    auto c2=exact.submit(Queue::compute,{},std::span(&p1,1),ok).plan->signal;
+    Ticket old_deps[]={c1,p1};
+    auto separate=exact.submit(Queue::direct,{},old_deps,ok);
+    assert(separate.plan->waits[1]==1 && separate.plan->waits[2]==1);
+    assert(exact.observe(exact.sent()));
+    // Repeated ring wraps: completion makes old dependencies safe.
+    for(unsigned i=0;i<1000;++i) {
+        auto a1=exact.submit(Queue::copy,{},std::span(&c2,1),ok);
+        assert(a1.result==Result::submitted && a1.plan->waits==Values{});
+        auto b1=exact.submit(Queue::compute,{},std::span(&a1.plan->signal,1),ok);
+        assert(b1.plan->waits[2]==a1.plan->signal.value);
+        Ticket both[]={a1.plan->signal,b1.plan->signal};
+        auto d1=exact.submit(Queue::direct,{},both,ok);
+        assert(d1.plan->waits[1]==b1.plan->signal.value && d1.plan->waits[2]==0);
+        assert(exact.observe(exact.sent()));
+    }
     Scheduler model({10000,10000,10000}, 64);
+    Scheduler baseline({10000,10000,10000},64,65536,false);
+    unsigned reduced_waits=0, legacy_waits=0;
     std::array<Resource, 16> resources{};
-    for (unsigned i=0;i<resources.size();++i) resources[i]=*model.register_resource(i+1,4);
+    for (unsigned i=0;i<resources.size();++i) {
+        resources[i]=*model.register_resource(i+1,4);
+        auto old=baseline.register_resource(i+1,4);
+        assert(old && old->generation==resources[i].generation);
+    }
     struct Node { Use use; Ticket ticket; Values ancestors; };
     std::array<std::vector<Values>, queues> ancestry;
     for (auto& q: ancestry) q.push_back({});
@@ -78,6 +105,12 @@ int main() {
         auto out=model.submit(q,uses,{},ok);
         assert(out.result==Result::submitted);
         auto plan=*out.plan;
+        auto old=baseline.submit(q,uses,{},ok);
+        assert(old.result==Result::submitted);
+        for(unsigned p=0;p<queues;++p) {
+            reduced_waits+=plan.waits[p]!=0;
+            legacy_waits+=old.plan->waits[p]!=0;
+        }
         auto qi=index(q);
         Values prev=ancestry[qi].back();
         for(unsigned p=0;p<queues;++p) if(plan.waits[p]) {
@@ -92,5 +125,7 @@ int main() {
         ancestry[qi].push_back(prev);
         for(const auto& u:uses) history[u.resource.id-1].push_back({u,plan.signal,prev});
     }
-    std::cout<<"Scheduler: 4000 randomized multi-resource submissions, hazard oracle and admission tests passed\n";
+    assert(reduced_waits<legacy_waits);
+    std::cout<<"Scheduler: 4000 randomized multi-resource submissions, hazard oracle and admission tests passed\n"
+        <<"Cross-queue waits: "<<legacy_waits<<" baseline, "<<reduced_waits<<" reduced\n";
 }
